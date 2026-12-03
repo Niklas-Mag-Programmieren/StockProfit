@@ -1,7 +1,7 @@
 // StockProfit Service Worker
 // Bei jedem Update dieser Version eine höhere Nummer eintragen,
 // dann zeigt die App den Hinweis „Neue Version verfügbar“.
-const VERSION = "1.4.1";
+const VERSION = "1.5.0";
 const CACHE = "stockprofit-" + VERSION;
 const SHELL = [
   "./",
@@ -9,8 +9,10 @@ const SHELL = [
   "./style.css",
   "./script.js",
   "./manifest.webmanifest",
-  "./icon-192.png",
-  "./icon-512.png"
+  "./icon-192.webp",
+  "./icon-512.webp",
+  "./apple-touch-icon.webp",
+  "./icon-maskable-512.webp"
 ];
 
 self.addEventListener("install", event => {

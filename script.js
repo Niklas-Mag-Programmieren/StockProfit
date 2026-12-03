@@ -4,6 +4,8 @@
 
 // Supabase-Verbindung (öffentlicher Publishable Key)
 const SUPABASE_URL = "https://yhdtkxwilugoawlpiisq.supabase.co";
+// Öffentliche Benutzer-ID des App-Erstellers; die echte Zugriffssperre liegt zusätzlich in Supabase RLS.
+const STOCKPROFIT_ADMIN_UID = "3f18fcd9-c161-466d-aa7b-4d8efecc1b27";
 const SUPABASE_ANON_KEY = "sb_publishable_LwMTBa4haDxsq5ZD9Zd5nw_p3lO5V76";
 const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
@@ -55,6 +57,7 @@ let cloudReady = false;      // true, wenn Cloud-Daten erfolgreich geladen wurde
 let loadedUserId = null;     // Konto, dessen Daten aktuell geladen sind
 let loadPromise = null;      // verhindert paralleles Mehrfach-Laden
 let saveQueue = Promise.resolve();
+let passwordRecoveryActive = false;
 
 function writeCache() {
   if (!currentUser) return;
@@ -160,12 +163,14 @@ function showAuthMode(mode) {
   document.getElementById("auth-login").hidden = mode !== "login";
   document.getElementById("auth-signup").hidden = mode !== "signup";
   document.getElementById("auth-reset").hidden = mode !== "reset";
+  document.getElementById("auth-update-password").hidden = mode !== "update-password";
   showAuthMessage("");
 
   const titles = {
     login: "Willkommen zurück",
     signup: "Konto erstellen",
-    reset: "Passwort zurücksetzen"
+    reset: "Passwort zurücksetzen",
+    "update-password": "Neues Passwort festlegen"
   };
   document.getElementById("auth-title").textContent = titles[mode];
 }
@@ -276,6 +281,19 @@ async function initAuthentication() {
   document.getElementById("show-reset").addEventListener("click", () => showAuthMode("reset"));
   document.getElementById("show-login-from-reset").addEventListener("click", () => showAuthMode("login"));
 
+  document.getElementById("auth-update-password").addEventListener("submit", async event => {
+    event.preventDefault();
+    const password = document.getElementById("new-password").value;
+    const confirmation = document.getElementById("confirm-new-password").value;
+    if (password.length < 8) return showAuthMessage("Das Passwort muss mindestens 8 Zeichen haben.", true);
+    if (password !== confirmation) return showAuthMessage("Die Passwörter stimmen nicht überein.", true);
+    const { error } = await supabaseClient.auth.updateUser({ password });
+    if (error) return showAuthMessage(error.message, true);
+    showAuthMessage("Passwort erfolgreich geändert. Du kannst dich jetzt anmelden.");
+    await supabaseClient.auth.signOut();
+    showAuthMode("login");
+  });
+
   document.getElementById("logout-button").addEventListener("click", async () => {
     const { error } = await supabaseClient.auth.signOut();
     if (error) notify("Abmelden fehlgeschlagen.");
@@ -283,12 +301,20 @@ async function initAuthentication() {
 
   // Wichtig: im Callback keine Supabase-Aufrufe direkt abwarten (Deadlock-Gefahr),
   // deshalb per setTimeout entkoppelt.
-  supabaseClient.auth.onAuthStateChange((_event, session) => {
+  supabaseClient.auth.onAuthStateChange((event, session) => {
+    if (event === "PASSWORD_RECOVERY") {
+      passwordRecoveryActive = true;
+      const authScreen = document.getElementById("auth-screen");
+      document.querySelector(".app").hidden = true;
+      authScreen.hidden = false;
+      showAuthMode("update-password");
+      return;
+    }
     setTimeout(() => handleAuthSession(session), 0);
   });
 
   const { data: sessionData } = await supabaseClient.auth.getSession();
-  await handleAuthSession(sessionData.session);
+  if (!passwordRecoveryActive) await handleAuthSession(sessionData.session);
 }
 
 function money(value) {
@@ -1582,28 +1608,84 @@ document.getElementById("reminder-days")?.addEventListener("change", e => {
 // SUPPORT – Tickets werden getrennt und nutzerbezogen in Supabase gespeichert.
 // Die SQL-Datei im ZIP richtet Tabelle und Zugriffsregeln ein.
 // ============================================
+function isStockProfitAdmin() {
+  return !!currentUser && currentUser.id === STOCKPROFIT_ADMIN_UID;
+}
+
 async function loadSupportTickets() {
   const host = document.getElementById("support-tickets");
   if (!host || !currentUser) return;
+  const adminPanel = document.getElementById("support-admin-panel");
+  if (adminPanel) adminPanel.hidden = !isStockProfitAdmin();
   host.innerHTML = "<p>Support-Anfragen werden geladen …</p>";
   const { data: tickets, error } = await supabaseClient.from("support_requests")
-    .select("id,category,subject,message,screenshot_data,status,admin_reply,created_at")
+    .select("id,category,subject,message,screenshot_data,status,admin_reply,created_at,user_id")
     .eq("user_id", currentUser.id).order("created_at", { ascending: false });
   if (error) {
     console.error("Support konnte nicht geladen werden:", error);
-    host.innerHTML = '<p>Support konnte nicht geladen werden. Bitte führe die Datei SUPABASE_SUPPORT_SETUP.sql im Supabase SQL Editor aus.</p><p>Technische Meldung: ' + escapeHTML(error.message || error.code || "unbekannt") + '</p>';
-    return;
+    host.innerHTML = '<p>Support konnte nicht geladen werden.</p><p>Technische Meldung: ' + escapeHTML(error.message || error.code || "unbekannt") + '</p>';
+  } else if (!tickets?.length) {
+    host.innerHTML = "<p>Noch keine Anfragen vorhanden.</p>";
+  } else {
+    host.innerHTML = tickets.map(t => `
+      <article class="support-ticket">
+        <div class="support-ticket-head"><div><span class="ticket-category">${escapeHTML(t.category)}</span><h4>${escapeHTML(t.subject)}</h4><small>${formatDate(String(t.created_at || "").slice(0,10))}</small></div><span class="ticket-status">${escapeHTML(t.status || "Offen")}</span></div>
+        <p>${escapeHTML(t.message)}</p>
+        ${t.screenshot_data ? `<img class="ticket-shot" src="${escapeHTML(t.screenshot_data)}" alt="Screenshot">` : ""}
+        ${t.admin_reply ? `<div class="support-reply"><strong>Antwort von StockProfit Support</strong><p>${escapeHTML(t.admin_reply)}</p></div>` : '<small>Wir haben deine Anfrage erhalten. Eine Antwort erscheint hier.</small>'}
+      </article>`).join("");
   }
-  if (!tickets?.length) { host.innerHTML = "<p>Noch keine Anfragen vorhanden.</p>"; applyLanguage(); return; }
-  host.innerHTML = tickets.map(t => `
-    <article class="support-ticket">
-      <div class="support-ticket-head"><div><span class="ticket-category">${escapeHTML(t.category)}</span><h4>${escapeHTML(t.subject)}</h4><small>${formatDate(String(t.created_at || "").slice(0,10))}</small></div><span class="ticket-status">${escapeHTML(t.status || "Offen")}</span></div>
-      <p>${escapeHTML(t.message)}</p>
-      ${t.screenshot_data ? `<img class="ticket-shot" src="${escapeHTML(t.screenshot_data)}" alt="Screenshot">` : ""}
-      ${t.admin_reply ? `<div class="support-reply"><strong>Antwort von StockProfit Support</strong><p>${escapeHTML(t.admin_reply)}</p></div>` : '<small>Wir haben deine Anfrage erhalten. Eine Antwort erscheint hier.</small>'}
-    </article>`).join("");
+  if (isStockProfitAdmin()) await loadAdminSupportTickets();
   applyLanguage();
 }
+
+async function loadAdminSupportTickets() {
+  const host = document.getElementById("admin-support-tickets");
+  if (!host || !isStockProfitAdmin()) return;
+  host.innerHTML = "<p>Alle Support-Anfragen werden geladen …</p>";
+  const { data: tickets, error } = await supabaseClient.from("support_requests")
+    .select("id,user_id,category,subject,message,screenshot_data,status,admin_reply,created_at")
+    .order("created_at", { ascending: false });
+  if (error) {
+    console.error("Admin-Support konnte nicht geladen werden:", error);
+    host.innerHTML = `<p>Admin-Support konnte nicht geladen werden: ${escapeHTML(error.message || error.code || "unbekannter Fehler")}</p>`;
+    return;
+  }
+  if (!tickets?.length) { host.innerHTML = "<p>Noch keine Support-Anfragen vorhanden.</p>"; return; }
+  host.innerHTML = tickets.map(t => `
+    <article class="support-ticket admin-ticket" data-ticket-id="${escapeHTML(t.id)}">
+      <div class="support-ticket-head"><div><span class="ticket-category">${escapeHTML(t.category)} · ${formatDate(String(t.created_at || "").slice(0,10))}</span><h4>${escapeHTML(t.subject)}</h4><small>Nutzer-ID: ${escapeHTML(t.user_id)}</small></div><span class="ticket-status">${escapeHTML(t.status || "Offen")}</span></div>
+      <p>${escapeHTML(t.message)}</p>
+      ${t.screenshot_data ? `<img class="ticket-shot" src="${escapeHTML(t.screenshot_data)}" alt="Screenshot des Nutzers">` : ""}
+      <label>Status<select class="admin-ticket-status"><option ${t.status === "Offen" ? "selected" : ""}>Offen</option><option ${t.status === "In Bearbeitung" ? "selected" : ""}>In Bearbeitung</option><option ${t.status === "Gelöst" ? "selected" : ""}>Gelöst</option></select></label>
+      <label>Deine Antwort<textarea class="admin-ticket-reply" rows="3" maxlength="5000" placeholder="Antwort an den Nutzer …">${escapeHTML(t.admin_reply || "")}</textarea></label>
+      <button class="primary admin-ticket-save" type="button">Antwort und Status speichern</button>
+    </article>`).join("");
+}
+
+async function saveAdminTicket(button) {
+  if (!isStockProfitAdmin()) return notify("Keine Berechtigung für die Support-Verwaltung.");
+  const card = button.closest(".admin-ticket");
+  const id = card?.dataset.ticketId;
+  if (!id) return;
+  button.disabled = true;
+  const status = card.querySelector(".admin-ticket-status").value;
+  const admin_reply = card.querySelector(".admin-ticket-reply").value.trim();
+  const { error } = await supabaseClient.from("support_requests")
+    .update({ status, admin_reply }).eq("id", id);
+  button.disabled = false;
+  if (error) {
+    console.error("Support-Antwort konnte nicht gespeichert werden:", error);
+    return notify("Speichern fehlgeschlagen: " + (error.message || "unbekannter Fehler"));
+  }
+  notify("Support-Antwort wurde gespeichert.");
+  await loadAdminSupportTickets();
+}
+
+document.getElementById("admin-support-tickets")?.addEventListener("click", event => {
+  const button = event.target.closest(".admin-ticket-save");
+  if (button) saveAdminTicket(button);
+});
 
 document.getElementById("support-form")?.addEventListener("submit", async event => {
   event.preventDefault();
@@ -1631,6 +1713,7 @@ document.getElementById("support-form")?.addEventListener("submit", async event 
   } finally { button.disabled = false; }
 });
 document.getElementById("refresh-support")?.addEventListener("click", loadSupportTickets);
+document.getElementById("refresh-admin-support")?.addEventListener("click", loadAdminSupportTickets);
 
 // ============================================
 // SPRACHEN – speichert die Auswahl lokal pro angemeldetem Konto.

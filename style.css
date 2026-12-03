@@ -1007,3 +1007,10 @@ textarea:focus { border-color: var(--green); box-shadow: 0 0 0 3px #64dca01a; }
   border-radius: 10px;
   object-fit: contain;
 }
+
+/* StockProfit 1.5.0 – Admin-Support */
+.admin-ticket { display: grid; gap: 12px; }
+.admin-ticket label { display: grid; gap: 7px; color: var(--muted); font-size: 11px; }
+.admin-ticket select, .admin-ticket textarea { width: 100%; }
+.admin-ticket-save { justify-self: start; }
+.ticket-shot { display: block; max-width: min(100%, 520px); max-height: 360px; object-fit: contain; border: 1px solid var(--border); border-radius: 9px; margin-top: 12px; }

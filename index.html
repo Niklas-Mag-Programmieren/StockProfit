@@ -10,8 +10,8 @@
   <meta name="apple-mobile-web-app-title" content="StockProfit">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <link rel="manifest" href="manifest.webmanifest">
-  <link rel="icon" type="image/png" href="icon-192.png">
-  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="icon" type="image/png" href="icon-192.webp">
+  <link rel="apple-touch-icon" href="apple-touch-icon.webp">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -43,6 +43,11 @@
       <label>E-Mail-Adresse<input id="reset-email" type="email" autocomplete="email" required placeholder="name@beispiel.de"></label>
       <button class="primary auth-submit" type="submit">Link anfordern</button>
       <div class="auth-switch"><button class="auth-link" type="button" id="show-login-from-reset">Zurück zur Anmeldung</button></div>
+    </form>
+    <form id="auth-update-password" hidden>
+      <label>Neues Passwort<input id="new-password" type="password" autocomplete="new-password" minlength="8" required placeholder="Mindestens 8 Zeichen"></label>
+      <label>Neues Passwort wiederholen<input id="confirm-new-password" type="password" autocomplete="new-password" minlength="8" required placeholder="Passwort wiederholen"></label>
+      <button class="primary auth-submit" type="submit">Passwort speichern</button>
     </form>
     <div id="auth-message" class="auth-message" aria-live="polite"></div>
   </div>
@@ -324,6 +329,10 @@
         </form>
       </div>
       <div class="panel"><div class="panel-header"><div><h3>Meine Support-Anfragen</h3><p>Hier kannst du den Bearbeitungsstatus und Antworten sehen.</p></div></div><div id="support-tickets" class="support-ticket-list"><p>Noch keine Anfragen vorhanden.</p></div></div>
+      <div id="support-admin-panel" class="panel" hidden>
+        <div class="panel-header"><div><h3>🛡️ Support-Verwaltung</h3><p>Nur für den StockProfit-Ersteller sichtbar. Hier kannst du alle Anfragen beantworten.</p></div><button class="ghost" id="refresh-admin-support" type="button">↻ Aktualisieren</button></div>
+        <div id="admin-support-tickets" class="support-ticket-list"><p>Support-Anfragen werden geladen …</p></div>
+      </div>
     </section>
 
     <section id="settings" class="page">
@@ -346,7 +355,7 @@
         <h3>App installieren</h3><p>Installiere StockProfit wie eine App auf Handy oder Laptop. Neue Versionen lädt die App selbst.</p>
         <div class="settings-actions"><button class="primary" id="install-app" type="button" hidden>⬇ App installieren</button></div>
         <small>iPhone/iPad: In Safari auf „Teilen“ tippen und „Zum Home-Bildschirm“ wählen. Android: Im Chrome-Menü „App installieren“ wählen. Laptop (Chrome/Edge): Symbol in der Adressleiste anklicken oder im Menü „App installieren“ wählen.</small>
-        <small>StockProfit Version 1.4.0</small>
+        <small>StockProfit Version 1.5.0</small>
       </div>
     </section>
 
