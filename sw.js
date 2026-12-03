@@ -1,7 +1,7 @@
 // StockProfit Service Worker
 // Bei jedem Update dieser Version eine höhere Nummer eintragen,
 // dann zeigt die App den Hinweis „Neue Version verfügbar“.
-const VERSION = "1.5.1";
+const VERSION = "1.6.0";
 const CACHE = "stockprofit-" + VERSION;
 const SHELL = [
   "./",

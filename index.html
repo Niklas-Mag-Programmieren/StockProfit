@@ -4,6 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>StockProfit – Reselling Manager</title>
+  <meta name="description" content="Verwalte Listings, Einkäufe, Verkäufe und Gewinne mit StockProfit.">
   <meta name="theme-color" content="#0b0f0e">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -18,13 +19,19 @@
 <section id="auth-screen" class="auth-screen">
   <div class="auth-card">
     <div class="auth-brand">
-      <div class="brand-icon">S</div>
+      <div class="brand-icon logo-mark"><span>S</span><i></i><b>P</b></div>
       <div>Stock<span>Profit</span><small>RESELLING MANAGER</small></div>
     </div>
     <h1 id="auth-title">Willkommen zurück</h1>
     <p>Verwalte dein Reselling-Business an einem Ort.</p>
 
-    <form id="auth-login">
+    <div id="auth-choice" class="auth-choice">
+      <button class="primary auth-submit" type="button" id="choose-login">Anmelden / Registrieren</button>
+      <button class="ghost auth-submit" type="button" id="choose-guest">Ohne Anmeldung fortfahren</button>
+      <small>5 kostenlose Listings testen – alle normalen Funktionen inklusive.</small>
+    </div>
+
+    <form id="auth-login" hidden>
       <label>E-Mail-Adresse<input id="login-email" type="email" autocomplete="email" required placeholder="name@beispiel.de"></label>
       <label>Passwort<input id="login-password" type="password" autocomplete="current-password" required placeholder="Dein Passwort"></label>
       <button class="primary auth-submit" type="submit">Anmelden</button>
@@ -55,7 +62,7 @@
 <div class="app" hidden>
   <aside class="sidebar">
     <div class="brand">
-      <div class="brand-icon">S</div>
+      <div class="brand-icon logo-mark"><span>S</span><i></i><b>P</b></div>
       <div>Stock<span>Profit</span><small>RESELLING MANAGER</small></div>
     </div>
 
@@ -67,7 +74,7 @@
       <button class="nav-item" data-page="sales">↗ <span>Verkäufe</span></button>
       <button class="nav-item" data-page="expenses">€ <span>Ausgaben</span></button>
       <button class="nav-item" data-page="statistics">▥ <span>Statistiken</span></button>
-      <button class="nav-item" data-page="support">♡ <span>Support</span></button>
+      <button class="nav-item" id="support-nav" data-page="support">♡ <span>Support</span></button>
       <button class="nav-item" data-page="settings">⚙ <span>Einstellungen</span></button>
     </nav>
 
@@ -80,7 +87,7 @@
         <h1 id="page-title">Dashboard</h1>
       </div>
       <div class="top-right">
-        <span id="auth-user-email" class="account-email"></span>
+        <span id="auth-user-email" class="account-email"></span><span id="guest-listing-counter" class="guest-counter" hidden></span>
 <button id="logout-button" class="logout-button" type="button">Abmelden</button>
         <span class="platform">● Vinted</span>
        <div class="avatar" id="avatar">?</div>
@@ -122,6 +129,11 @@
       <div class="panel reminder-panel">
         <div class="panel-header"><div><h3>Erinnerungen</h3><p>Artikel, um die du dich kümmern könntest</p></div><span class="reminder-count" id="reminder-count">0</span></div>
         <div id="dashboard-reminders" class="reminder-list"><p>Alles im Blick – aktuell keine Erinnerungen.</p></div>
+      </div>
+
+      <div class="dashboard-extra-grid">
+        <div class="panel" id="forecast-widget"><div class="panel-header"><div><h3>Gewinn-Prognose</h3><p>Möglicher Gewinn, wenn deine offenen Artikel verkauft werden</p></div></div><strong class="forecast-value" id="forecast-value">0,00 €</strong><small id="forecast-note">Trage bei Artikeln einen erwarteten Verkaufspreis ein.</small></div>
+        <div class="panel" id="goal-widget"><div class="panel-header"><div><h3>Monatsziel</h3><p>Dein Gewinnziel für diesen Monat</p></div></div><div class="goal-row"><strong id="goal-progress-text">0 %</strong><input id="monthly-goal-input" type="number" min="1" step="1" placeholder="Ziel in €"></div><div class="goal-track"><div id="goal-progress-bar"></div></div><small id="goal-progress-note">Lege dein Monatsziel fest.</small></div>
       </div>
 
       <div class="content-grid">
@@ -208,6 +220,9 @@
             <label id="purchase-price-field">Einkaufspreis (€)<input id="purchase-price" type="number" min="0" step="0.01" required placeholder="0,00"></label>
             <label id="purchase-shipping-field">Einkaufsversand (€)<input id="purchase-shipping" type="number" min="0" step="0.01" value="0"></label>
             <label>Einkaufs-/Besitzdatum<input id="purchase-date" type="date" required></label>
+            <label>Erwarteter Verkaufspreis (€)<input id="purchase-expected-price" type="number" min="0" step="0.01" placeholder="Optional"></label>
+            <label>Barcode / Artikelnummer<input id="purchase-barcode" maxlength="80" placeholder="Optional"></label>
+            <label class="full">Notizen<textarea id="purchase-notes" rows="2" maxlength="1000" placeholder="z. B. Zustand, Größe, Besonderheiten …"></textarea></label>
             <label id="purchase-platform-field">Einkaufsplattform
               <select id="purchase-platform">
                 <option>Vinted</option><option>Kleinanzeigen</option><option>eBay</option><option>Sonstige</option>
@@ -216,7 +231,7 @@
             <p id="personal-item-note" class="full personal-item-note" hidden>Dieser Artikel stammt aus deinem privaten Besitz. Es werden keine Einkaufskosten für dein Reselling berechnet.</p>
 
             <label class="full">Foto (optional)
-              <input id="purchase-image" type="file" accept="image/*">
+              <input id="purchase-image" type="file" accept="image/*" multiple>
               <img id="purchase-image-preview" class="image-preview" alt="Vorschau" hidden>
             </label>
 
@@ -311,6 +326,7 @@
         <h3>Gewinn pro Monat</h3>
         <div id="monthly-stats"></div>
       </div>
+      <div class="panel"><div class="panel-header"><div><h3>Weitere Auswertungen</h3><p>Ergebnisse nach Marke und Verkaufsplattform</p></div><select id="stats-period"><option value="all">Gesamter Zeitraum</option><option value="year">Dieses Jahr</option><option value="month">Dieser Monat</option><option value="90">Letzte 90 Tage</option></select></div><div class="analytics-grid"><div><h4>Gewinn nach Marke</h4><div id="brand-stats"></div></div><div><h4>Gewinn nach Plattform</h4><div id="platform-stats"></div></div></div><div class="analytics-grid"><div><h4>Top-Artikel</h4><div id="best-item-stats"></div></div><div><h4>Verkaufsdauer</h4><div id="duration-stats"></div></div></div></div>
     </section>
 
     <section id="support" class="page">
@@ -352,10 +368,18 @@
         <label class="settings-field">Erinnerung nach<select id="reminder-days"><option value="14">14 Tagen</option><option value="30" selected>30 Tagen</option><option value="60">60 Tagen</option><option value="90">90 Tagen</option></select></label>
       </div>
       <div class="panel settings-panel">
+        <h3>Dashboard anpassen</h3><p>Wähle, welche Übersichtskarten angezeigt werden.</p>
+        <div class="settings-actions"><label><input type="checkbox" id="widget-forecast" checked> Gewinn-Prognose</label><label><input type="checkbox" id="widget-goal" checked> Monatsziel</label></div>
+      </div>
+      <div class="panel settings-panel">
+        <h3>Berichte & Rechtliches</h3><p>Speichere deine Auswertungen als PDF oder öffne die rechtlichen Informationen.</p>
+        <div class="settings-actions"><button class="primary" id="export-pdf" type="button">Als PDF drucken / speichern</button><button class="ghost" id="show-legal" type="button">Impressum & Datenschutz</button></div>
+      </div>
+      <div class="panel settings-panel">
         <h3>App installieren</h3><p>Installiere StockProfit wie eine App auf Handy oder Laptop. Neue Versionen lädt die App selbst.</p>
         <div class="settings-actions"><button class="primary" id="install-app" type="button" hidden>⬇ App installieren</button></div>
         <small>iPhone/iPad: In Safari auf „Teilen“ tippen und „Zum Home-Bildschirm“ wählen. Android: Im Chrome-Menü „App installieren“ wählen. Laptop (Chrome/Edge): Symbol in der Adressleiste anklicken oder im Menü „App installieren“ wählen.</small>
-        <small>StockProfit Version 1.5.0</small>
+        <small>StockProfit Version 1.6.0</small>
       </div>
     </section>
 
@@ -374,6 +398,9 @@
     </form>
   </div>
 </div>
+<div id="qr-modal" class="modal" hidden><div class="modal-card qr-card"><button class="modal-close" type="button" data-close-modal="qr-modal">✕</button><h3 id="qr-title">Artikel-QR-Code</h3><div id="qr-code"></div><p id="qr-description"></p><div class="modal-actions"><button class="ghost" id="qr-print" type="button">QR-Code drucken</button><button class="primary" type="button" data-close-modal="qr-modal">Schließen</button></div></div></div>
+<div id="item-detail-modal" class="modal" hidden><div class="modal-card"><button class="modal-close" type="button" data-close-modal="item-detail-modal">✕</button><div id="item-detail-content"></div></div></div>
+<div id="legal-modal" class="modal" hidden><div class="modal-card"><button class="modal-close" type="button" data-close-modal="legal-modal">✕</button><h3>Impressum & Datenschutz</h3><p><strong>Impressum</strong></p><p>Angaben zum Anbieter müssen vom Betreiber ergänzt werden, bevor StockProfit öffentlich geschäftlich angeboten wird.</p><p><strong>Datenschutz</strong></p><p>StockProfit speichert angemeldete Nutzerdaten in Supabase. Im Gastmodus bleiben Daten lokal im Browser. Support-Anfragen werden nur für angemeldete Konten angeboten. Bitte ergänze vor einem öffentlichen Start die vollständigen Angaben zum Verantwortlichen, Kontakt, Hosting, Speicherdauer und Betroffenenrechten.</p></div></div>
 <div id="update-banner" class="update-banner" hidden>
   <span>Neue Version verfügbar.</span>
   <button id="update-reload" class="primary" type="button">Jetzt aktualisieren</button>
@@ -382,6 +409,7 @@
 <div id="toast" class="toast"></div>
 
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <script src="./script.js"></script>
 </body>
 </html>

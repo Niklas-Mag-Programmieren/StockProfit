@@ -14,6 +14,10 @@ const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_
 const LEGACY_KEYS = ["stockprofit_data_v1", "flipledger_data_v1"];
 // Lokaler Zwischenspeicher, pro Konto getrennt.
 const CACHE_PREFIX = "stockprofit_cache_v2_";
+const GUEST_DATA_KEY = "stockprofit_guest_data_v1";
+const GUEST_COUNT_KEY = "stockprofit_guest_created_count_v1";
+const GUEST_LIMIT = 5;
+let isGuest = false;
 
 function emptyData() {
   return { items: [], sales: [], expenses: [] };
@@ -70,6 +74,13 @@ function writeCache() {
 
 // Speichert lokal, aktualisiert sofort die Anzeige und schreibt danach in die Cloud.
 function save() {
+  if (isGuest) {
+    try { localStorage.setItem(GUEST_DATA_KEY, JSON.stringify(data)); }
+    catch (error) { notify("Der lokale Speicher ist voll. Bitte exportiere ein Backup."); }
+    renderAll();
+    updateGuestCounter();
+    return Promise.resolve();
+  }
   writeCache();
   renderAll();
 
@@ -102,8 +113,17 @@ function save() {
   return saveQueue;
 }
 
+function mergeDatasets(primary, secondary) {
+  const merge = (a, b) => {
+    const seen = new Set((a || []).map(x => x?.id).filter(Boolean));
+    return [...(a || []), ...(b || []).filter(x => x && x.id && !seen.has(x.id))];
+  };
+  return { items: merge(primary?.items, secondary?.items), sales: merge(primary?.sales, secondary?.sales), expenses: merge(primary?.expenses, secondary?.expenses) };
+}
+
 async function loadUserData(user) {
   currentUser = user;
+  isGuest = false;
   cloudReady = false;
 
   const { data: row, error } = await supabaseClient
@@ -121,12 +141,18 @@ async function loadUserData(user) {
     return false;
   }
 
+  const guestData = normalizeData(readJSON(GUEST_DATA_KEY) || emptyData());
   if (row && row.data) {
-    data = normalizeData(row.data);
+    data = mergeDatasets(normalizeData(row.data), guestData);
     cloudReady = true;
+    if (guestData.items.length || guestData.sales.length || guestData.expenses.length) {
+      const { error: mergeError } = await supabaseClient.from("user_data").upsert({ user_id: user.id, data, updated_at: new Date().toISOString() });
+      if (mergeError) { console.error("Gastdaten konnten nicht übernommen werden:", mergeError); notify("Deine Gastdaten bleiben vorerst auf diesem Gerät. Bitte später erneut anmelden."); cloudReady = false; }
+      else { localStorage.removeItem(GUEST_DATA_KEY); localStorage.removeItem(GUEST_COUNT_KEY); }
+    }
   } else {
     // Erster Login: vorhandene lokale Altdaten einmalig übernehmen
-    data = readLegacyData() || emptyData();
+    data = mergeDatasets(readLegacyData() || emptyData(), guestData);
 
     const { error: insertError } = await supabaseClient
       .from("user_data")
@@ -142,6 +168,8 @@ async function loadUserData(user) {
     } else {
       cloudReady = true;
       clearLegacyData(); // damit sie nie in ein anderes Konto gelangen
+      localStorage.removeItem(GUEST_DATA_KEY);
+      localStorage.removeItem(GUEST_COUNT_KEY);
     }
   }
 
@@ -160,6 +188,8 @@ function showAuthMessage(message, isError = false) {
 }
 
 function showAuthMode(mode) {
+  const choice = document.getElementById("auth-choice");
+  if (choice) choice.hidden = mode !== "choice";
   document.getElementById("auth-login").hidden = mode !== "login";
   document.getElementById("auth-signup").hidden = mode !== "signup";
   document.getElementById("auth-reset").hidden = mode !== "reset";
@@ -167,6 +197,7 @@ function showAuthMode(mode) {
   showAuthMessage("");
 
   const titles = {
+    choice: "Willkommen bei StockProfit",
     login: "Willkommen zurück",
     signup: "Konto erstellen",
     reset: "Passwort zurücksetzen",
@@ -175,22 +206,48 @@ function showAuthMode(mode) {
   document.getElementById("auth-title").textContent = titles[mode];
 }
 
+function updateGuestCounter() {
+  const counter = document.getElementById("guest-listing-counter");
+  if (!counter) return;
+  const used = Math.min(GUEST_LIMIT, Number(localStorage.getItem(GUEST_COUNT_KEY) || data.items.length));
+  counter.textContent = `Gast · ${Math.max(0, GUEST_LIMIT - used)} Listings frei`;
+  counter.hidden = !isGuest;
+}
+
+function startGuestMode() {
+  isGuest = true;
+  currentUser = null;
+  cloudReady = false;
+  loadedUserId = null;
+  data = normalizeData(readJSON(GUEST_DATA_KEY) || emptyData());
+  if (localStorage.getItem(GUEST_COUNT_KEY) === null) localStorage.setItem(GUEST_COUNT_KEY, String(data.items.length));
+  localStorage.setItem("stockprofit_guest_active", "1");
+  document.getElementById("auth-screen").hidden = true;
+  document.querySelector(".app").hidden = false;
+  updateAccountUI(null);
+  document.getElementById("auth-user-email").textContent = "Gastmodus";
+  document.getElementById("logout-button").textContent = "Anmelden";
+  updateGuestCounter();
+  renderAll();
+  const target = new URLSearchParams(location.search).get("item");
+  if (target) setTimeout(() => openItemDetail(target), 250);
+}
+
 function updateAccountUI(user) {
   const email = user?.email || "";
   document.getElementById("auth-user-email").textContent = email;
   document.getElementById("avatar").textContent =
-    email ? email.charAt(0).toUpperCase() : "?";
+    email ? email.charAt(0).toUpperCase() : (isGuest ? "G" : "?");
+  const counter = document.getElementById("guest-listing-counter");
+  if (counter) counter.hidden = !isGuest;
+  const supportNav = document.getElementById("support-nav");
+  if (supportNav) supportNav.hidden = isGuest;
 }
 
 // Alles zurücksetzen, sobald niemand angemeldet ist.
 function resetSession() {
-  if (currentUser) {
-    try {
-      localStorage.removeItem(cacheKey(currentUser.id));
-    } catch {}
-  }
-
   currentUser = null;
+  isGuest = false;
   cloudReady = false;
   loadedUserId = null;
   data = emptyData();
@@ -205,9 +262,12 @@ async function handleAuthSession(session) {
   const app = document.querySelector(".app");
 
   if (!session) {
+    if (passwordRecoveryActive) { document.querySelector(".app").hidden = true; document.getElementById("auth-screen").hidden = false; showAuthMode("update-password"); return; }
     resetSession();
+    if (localStorage.getItem("stockprofit_guest_active") === "1") { startGuestMode(); return; }
     app.hidden = true;
     authScreen.hidden = false;
+    showAuthMode("choice");
     return;
   }
 
@@ -222,12 +282,18 @@ async function handleAuthSession(session) {
     await loadPromise;
   }
 
+  localStorage.removeItem("stockprofit_guest_active");
   updateAccountUI(session.user);
+  document.getElementById("logout-button").textContent = "Abmelden";
   authScreen.hidden = true;
   app.hidden = false;
+  const target = new URLSearchParams(location.search).get("item");
+  if (target) setTimeout(() => openItemDetail(target), 250);
 }
 
 async function initAuthentication() {
+  document.getElementById("choose-login")?.addEventListener("click", () => showAuthMode("login"));
+  document.getElementById("choose-guest")?.addEventListener("click", startGuestMode);
   document.getElementById("auth-login").addEventListener("submit", async event => {
     event.preventDefault();
     const email = document.getElementById("login-email").value.trim();
@@ -288,13 +354,25 @@ async function initAuthentication() {
     if (password.length < 8) return showAuthMessage("Das Passwort muss mindestens 8 Zeichen haben.", true);
     if (password !== confirmation) return showAuthMessage("Die Passwörter stimmen nicht überein.", true);
     const { error } = await supabaseClient.auth.updateUser({ password });
-    if (error) return showAuthMessage(error.message, true);
+    if (error) {
+      const message = /session/i.test(error.message || "") ? "Die Passwort-Reset-Sitzung ist abgelaufen. Fordere bitte einen neuen Link an und öffne ihn direkt nach Erhalt." : error.message;
+      return showAuthMessage(message, true);
+    }
     showAuthMessage("Passwort erfolgreich geändert. Du kannst dich jetzt anmelden.");
+    passwordRecoveryActive = false;
+    history.replaceState(null, "", window.location.pathname);
     await supabaseClient.auth.signOut();
     showAuthMode("login");
   });
 
   document.getElementById("logout-button").addEventListener("click", async () => {
+    if (isGuest) {
+      localStorage.removeItem("stockprofit_guest_active");
+      document.querySelector(".app").hidden = true;
+      document.getElementById("auth-screen").hidden = false;
+      showAuthMode("choice");
+      return;
+    }
     const { error } = await supabaseClient.auth.signOut();
     if (error) notify("Abmelden fehlgeschlagen.");
   });
@@ -323,6 +401,11 @@ async function initAuthentication() {
     document.querySelector(".app").hidden = true;
     document.getElementById("auth-screen").hidden = false;
     showAuthMode("update-password");
+  } else if (recoveryUrl && !sessionData.session) {
+    document.querySelector(".app").hidden = true;
+    document.getElementById("auth-screen").hidden = false;
+    showAuthMode("reset");
+    showAuthMessage("Der Passwort-Link ist abgelaufen oder konnte nicht bestätigt werden. Fordere bitte einen neuen Link an.", true);
   } else if (!passwordRecoveryActive) {
     await handleAuthSession(sessionData.session);
   }
@@ -473,6 +556,7 @@ function actionButtons(type, id) {
   return `
     <td class="actions">
       <button class="row-btn" data-action="edit" data-type="${type}" data-id="${safeId}">Bearbeiten</button>
+      ${type === "item" ? `<button class="row-btn" data-action="qr" data-id="${safeId}">QR</button><button class="row-btn" data-action="duplicate" data-id="${safeId}">Duplizieren</button>` : ""}
       <button class="row-btn danger" data-action="delete" data-type="${type}" data-id="${safeId}">Löschen</button>
     </td>
   `;
@@ -483,6 +567,7 @@ function actionButtons(type, id) {
 // ============================================
 
 function showPage(page) {
+  if (page === "support" && isGuest) return notify("Support ist nur mit einem Konto verfügbar.");
   document.querySelectorAll(".page").forEach(p => {
     p.classList.remove("active");
   });
@@ -595,16 +680,16 @@ let purchaseImage = "";
 
 document.getElementById("purchase-image")?.addEventListener("change", async event => {
   const preview = document.getElementById("purchase-image-preview");
-  const file = event.target.files[0];
+  const files = Array.from(event.target.files || []).slice(0, 4);
 
-  purchaseImage = "";
+  purchaseImage = [];
   if (preview) preview.hidden = true;
-  if (!file) return;
+  if (!files.length) return;
 
   try {
-    purchaseImage = await compressImage(file);
+    purchaseImage = await Promise.all(files.map(file => compressImage(file, 600, 0.70)));
     if (preview) {
-      preview.src = purchaseImage;
+      preview.src = purchaseImage[0];
       preview.hidden = false;
     }
   } catch {
@@ -617,6 +702,13 @@ document.getElementById("purchase-form").addEventListener(
   "submit", event => {
     event.preventDefault();
 
+    if (isGuest && Number(localStorage.getItem(GUEST_COUNT_KEY) || 0) >= GUEST_LIMIT) {
+      notify("Du hast alle 5 kostenlosen Gast-Listings verwendet. Melde dich an, um unbegrenzt weiterzumachen.");
+      document.getElementById("auth-screen").hidden = false;
+      document.querySelector(".app").hidden = true;
+      showAuthMode("choice");
+      return;
+    }
     const price = Number(
       document.getElementById("purchase-price").value
     );
@@ -643,12 +735,17 @@ document.getElementById("purchase-form").addEventListener(
       cost: personal ? 0 : price + shipping,
       date: document.getElementById("purchase-date").value,
       platform: personal ? "Eigener Kleiderschrank" : document.getElementById("purchase-platform").value,
-      image: purchaseImage,
+      image: Array.isArray(purchaseImage) ? (purchaseImage[0] || "") : purchaseImage,
+      images: Array.isArray(purchaseImage) ? purchaseImage : (purchaseImage ? [purchaseImage] : []),
+      expectedPrice: Number(document.getElementById("purchase-expected-price")?.value || 0),
+      barcode: document.getElementById("purchase-barcode")?.value.trim() || "",
+      notes: document.getElementById("purchase-notes")?.value.trim() || "",
       status: "available",
       listingStatus: "eingelagert"
     };
 
     data.items.push(item);
+    if (isGuest) localStorage.setItem(GUEST_COUNT_KEY, String(Number(localStorage.getItem(GUEST_COUNT_KEY) || 0) + 1));
 
     save();
     event.target.reset();
@@ -659,6 +756,9 @@ document.getElementById("purchase-form").addEventListener(
 
     document.getElementById("purchase-date").value = today();
     document.getElementById("purchase-shipping").value = 0;
+    document.getElementById("purchase-expected-price").value = "";
+    document.getElementById("purchase-barcode").value = "";
+    document.getElementById("purchase-notes").value = "";
     document.getElementById("purchase-item-type").value = "resale";
     updatePurchaseTypeFields();
 
@@ -857,8 +957,11 @@ function openEdit(type, id) {
       `<label id="edit-price-field">Einkaufspreis (€)<input id="edit-price" type="number" min="0" step="0.01" value="${escapeHTML(item.price ?? 0)}" required></label>` +
       `<label id="edit-shipping-field">Einkaufsversand (€)<input id="edit-shipping" type="number" min="0" step="0.01" value="${escapeHTML(item.shipping ?? 0)}"></label>` +
       field("Einkaufs-/Besitzdatum", "edit-date", "date", item.date, "required") +
+      field("Erwarteter Verkaufspreis (€)", "edit-expected-price", "number", item.expectedPrice || 0, 'min="0" step="0.01"') +
+      field("Barcode / Artikelnummer", "edit-barcode", "text", item.barcode || "") +
+      `<label class="full">Notizen<textarea id="edit-notes" rows="2" maxlength="1000">${escapeHTML(item.notes || "")}</textarea></label>` +
       `<label id="edit-platform-field">Einkaufsplattform<select id="edit-platform">${optionsHTML(PLATFORMS, item.platform)}</select></label>` +
-      `<label class="full">Foto<input id="edit-image" type="file" accept="image/*"></label>` +
+      `<label class="full">Weiteres / neues Foto<input id="edit-image" type="file" accept="image/*"></label>` +
       `<div class="edit-image-row full">
          <img id="edit-image-preview" class="thumb big" alt="" ${item.image ? `src="${escapeHTML(item.image)}"` : "hidden"}>
          <button type="button" class="ghost" id="edit-image-remove" ${item.image ? "" : "hidden"}>Foto entfernen</button>
@@ -980,10 +1083,13 @@ document.getElementById("edit-form")?.addEventListener("submit", event => {
       shipping: personal ? 0 : shipping,
       cost: personal ? 0 : price + shipping,
       date: val("edit-date"),
-      platform: personal ? "Eigener Kleiderschrank" : val("edit-platform")
+      platform: personal ? "Eigener Kleiderschrank" : val("edit-platform"),
+      expectedPrice: num("edit-expected-price"),
+      barcode: val("edit-barcode").trim(),
+      notes: val("edit-notes").trim()
     });
 
-    if (editing.image !== undefined) item.image = editing.image;
+    if (editing.image !== undefined) { item.image = editing.image; item.images = editing.image ? [editing.image] : []; }
   }
 
   if (editing.type === "sale") {
@@ -1090,6 +1196,9 @@ document.addEventListener("click", event => {
   const { action, type, id } = button.dataset;
   if (action === "edit") openEdit(type, id);
   if (action === "delete") deleteEntry(type, id);
+  if (action === "qr") openItemQR(id);
+  if (action === "duplicate") duplicateItem(id);
+  if (action === "view-item") openItemDetail(id);
 });
 
 document.addEventListener("change", event => {
@@ -1122,6 +1231,39 @@ document.getElementById("inventory-table-view")?.addEventListener("click", () =>
   inventoryView = "table";
   renderInventory();
 });
+
+// ============================================
+// QR-CODES, ARTIKELDETAILS, DUPLIZIEREN
+// ============================================
+function openItemQR(id) {
+  const item = getItem(id); if (!item) return;
+  const modal = document.getElementById("qr-modal");
+  const host = document.getElementById("qr-code");
+  host.innerHTML = "";
+  const url = new URL(window.location.href); url.searchParams.set("item", id); url.hash = "";
+  document.getElementById("qr-title").textContent = `QR-Code · ${item.name}`;
+  document.getElementById("qr-description").textContent = "Beim Scannen wird dieser Artikel in StockProfit geöffnet. Auf anderen Geräten ist eine Anmeldung mit demselben Konto erforderlich.";
+  if (window.QRCode) new QRCode(host, { text: url.toString(), width: 220, height: 220, correctLevel: QRCode.CorrectLevel.M });
+  else host.textContent = "QR-Code-Bibliothek konnte nicht geladen werden. Bitte Internetverbindung prüfen.";
+  modal.hidden = false;
+}
+function openItemDetail(id) {
+  const item = getItem(id); if (!item) return;
+  const sale = data.sales.find(s => s.itemId === id);
+  const duration = sale ? Math.max(0, Math.round((new Date(sale.date) - new Date(item.date)) / 86400000)) : null;
+  document.getElementById("item-detail-content").innerHTML = `<h3>${escapeHTML(item.name)}</h3><p>${escapeHTML(item.brand || "")}</p>${(item.images?.length ? item.images : (item.image ? [item.image] : [])).map(src => `<img class="detail-image" src="${escapeHTML(src)}" alt="">`).join("")}<p><b>Status:</b> ${escapeHTML(stageLabel(item))}</p><p><b>Einkauf:</b> ${formatDate(item.date)} · ${money(item.cost || 0)}</p><p><b>Erwarteter Verkauf:</b> ${money(item.expectedPrice || 0)}</p>${sale ? `<p><b>Verkauft am:</b> ${formatDate(sale.date)} · Dauer: ${duration} Tage</p>` : ""}<p>${escapeHTML(item.notes || "Keine Notizen")}</p><p><b>Barcode:</b> ${escapeHTML(item.barcode || "–")}</p>`;
+  document.getElementById("item-detail-modal").hidden = false;
+}
+function duplicateItem(id) {
+  const item = getItem(id); if (!item) return;
+  if (isGuest && Number(localStorage.getItem(GUEST_COUNT_KEY) || 0) >= GUEST_LIMIT) return notify("Gastlimit erreicht. Melde dich an, um weitere Listings anzulegen.");
+  const copy = { ...item, id: crypto.randomUUID(), name: `${item.name} (Kopie)`, status: "available", listingStatus: "eingelagert", images: [...(item.images || (item.image ? [item.image] : []))] };
+  delete copy.createdAt; data.items.push(copy);
+  if (isGuest) localStorage.setItem(GUEST_COUNT_KEY, String(Number(localStorage.getItem(GUEST_COUNT_KEY) || 0) + 1));
+  save(); notify("Artikel dupliziert.");
+}
+document.querySelectorAll("[data-close-modal]").forEach(button => button.addEventListener("click", () => { const el = document.getElementById(button.dataset.closeModal); if (el) el.hidden = true; }));
+document.getElementById("qr-print")?.addEventListener("click", () => { const html = document.getElementById("qr-code").innerHTML; const win = window.open("", "_blank", "width=420,height=520"); if (!win) return notify("Pop-up wurde blockiert."); win.document.write(`<html><body style="font-family:Arial;text-align:center;padding:30px"><h2>${escapeHTML(document.getElementById("qr-title").textContent)}</h2>${html}</body></html>`); win.document.close(); win.print(); });
 
 // ============================================
 // TABELLEN
@@ -1198,6 +1340,42 @@ function renderDashboard() {
     );
 
   renderDashboardReminders();
+  renderForecastAndGoal();
+}
+
+function renderForecastAndGoal() {
+  const open = data.items.filter(i => i.status !== "sold");
+  const forecast = open.reduce((sum, item) => sum + Math.max(0, Number(item.expectedPrice || 0) - Number(item.cost || 0)), 0);
+  const forecastEl = document.getElementById("forecast-value"); if (forecastEl) forecastEl.textContent = money(forecast);
+  const expectedCount = open.filter(i => Number(i.expectedPrice || 0) > 0).length;
+  const note = document.getElementById("forecast-note"); if (note) note.textContent = `${expectedCount} von ${open.length} offenen Artikeln mit Verkaufspreis kalkuliert.`;
+  const goal = Number(localStorage.getItem(`stockprofit_month_goal_${currentUser?.id || "guest"}`) || 0);
+  const input = document.getElementById("monthly-goal-input"); if (input && document.activeElement !== input) input.value = goal || "";
+  const monthProfit = totalResult(today().slice(0,7));
+  const percent = goal > 0 ? Math.max(0, Math.min(100, monthProfit / goal * 100)) : 0;
+  const text = document.getElementById("goal-progress-text"); if (text) text.textContent = `${Math.round(percent)} %`;
+  const bar = document.getElementById("goal-progress-bar"); if (bar) bar.style.width = `${percent}%`;
+  const goalNote = document.getElementById("goal-progress-note"); if (goalNote) goalNote.textContent = goal ? `${money(monthProfit)} von ${money(goal)} Monatsziel erreicht.` : "Lege dein Monatsziel fest.";
+  updateGuestCounter();
+}
+
+document.getElementById("monthly-goal-input")?.addEventListener("change", event => { const value = Math.max(0, Number(event.target.value || 0)); localStorage.setItem(`stockprofit_month_goal_${currentUser?.id || "guest"}`, String(value)); renderForecastAndGoal(); });
+["widget-forecast", "widget-goal"].forEach(id => document.getElementById(id)?.addEventListener("change", () => { localStorage.setItem(`stockprofit_${id}`, document.getElementById(id).checked ? "1" : "0"); applyDashboardWidgets(); }));
+function applyDashboardWidgets() { const a = document.getElementById("forecast-widget"), b = document.getElementById("goal-widget"); if (a) a.hidden = localStorage.getItem("stockprofit_widget-forecast") === "0"; if (b) b.hidden = localStorage.getItem("stockprofit_widget-goal") === "0"; }
+document.getElementById("export-pdf")?.addEventListener("click", () => window.print());
+document.getElementById("show-legal")?.addEventListener("click", () => { document.getElementById("legal-modal").hidden = false; });
+document.getElementById("stats-period")?.addEventListener("change", renderExtraAnalytics);
+
+function renderExtraAnalytics() {
+  const period = document.getElementById("stats-period")?.value || "all";
+  const cutoff = new Date(); if (period === "month") cutoff.setDate(1); else if (period === "year") cutoff.setMonth(0,1); else if (period === "90") cutoff.setDate(cutoff.getDate()-90);
+  const sales = data.sales.filter(s => period === "all" || new Date(s.date + "T12:00:00") >= cutoff);
+  const aggregate = keyFn => { const map = new Map(); sales.forEach(s => { const item = getItem(s.itemId); if (!item) return; const key = keyFn(s,item) || "Unbekannt"; map.set(key,(map.get(key)||0)+profit(s,item)); }); return [...map.entries()].sort((a,b)=>b[1]-a[1]); };
+  const renderList = (id, rows) => { const el=document.getElementById(id); if (el) el.innerHTML = rows.length ? rows.slice(0,6).map(([k,v])=>`<div class="analytics-row"><span>${escapeHTML(k)}</span><strong>${money(v)}</strong></div>`).join("") : "<small>Noch keine Daten.</small>"; };
+  renderList("brand-stats", aggregate((s,i)=>i.brand || "Ohne Marke")); renderList("platform-stats", aggregate(s=>s.platform || "Sonstige"));
+  const top = aggregate((s,i)=>i.name); renderList("best-item-stats", top.slice(0,3));
+  const durations = sales.map(s=>{const i=getItem(s.itemId); return i ? Math.max(0,Math.round((new Date(s.date)-new Date(i.date))/86400000)) : null;}).filter(x=>x!==null);
+  const el=document.getElementById("duration-stats"); if(el) el.innerHTML=durations.length ? `<div class="analytics-row"><span>Durchschnittliche Verkaufsdauer</span><strong>${Math.round(durations.reduce((a,b)=>a+b,0)/durations.length)} Tage</strong></div><div class="analytics-row"><span>Schnellster Verkauf</span><strong>${Math.min(...durations)} Tage</strong></div>` : "<small>Noch keine Verkäufe.</small>";
 }
 
 function renderDashboardReminders() {
@@ -1273,7 +1451,7 @@ function renderInventory() {
       <article class="inventory-card">
         <div class="inventory-card-image">
           ${item.image
-            ? `<img src="${escapeHTML(item.image)}" alt="${escapeHTML(item.name || "Artikel")}">`
+            ? `<img data-action="view-item" data-id="${escapeHTML(item.id)}" src="${escapeHTML(item.image)}" alt="${escapeHTML(item.name || "Artikel")}">`
             : `<div class="inventory-image-placeholder">▣<span>Kein Foto</span></div>`}
           <span class="inventory-type-tag ${itemType(item) === "personal" ? "personal" : ""}">
             ${ITEM_TYPE_LABELS[itemType(item)]}
@@ -1295,6 +1473,8 @@ function renderInventory() {
           </label>
           <div class="inventory-card-actions">
             <button class="row-btn" data-action="edit" data-type="item" data-id="${escapeHTML(item.id)}">Bearbeiten</button>
+            <button class="row-btn" data-action="qr" data-id="${escapeHTML(item.id)}">QR</button>
+            <button class="row-btn" data-action="duplicate" data-id="${escapeHTML(item.id)}">Duplizieren</button>
             <button class="row-btn danger" data-action="delete" data-type="item" data-id="${escapeHTML(item.id)}">Löschen</button>
           </div>
         </div>
@@ -1361,7 +1541,7 @@ function renderPurchases() {
 function renderSales() {
   document.getElementById("sales-table").innerHTML =
     tableOrEmpty(
-      ["Artikel", "Verkaufspreis", "Gebühren", "Versand", "Gewinn", "Datum", ""],
+      ["Artikel", "Verkaufspreis", "Gebühren", "Versand", "Gewinn", "Datum", "Verkaufsdauer", ""],
       [...data.sales]
         .sort((a, b) => b.date.localeCompare(a.date))
         .map(sale => {
@@ -1378,6 +1558,7 @@ function renderSales() {
                 ${money(result)}
               </td>
               <td>${formatDate(sale.date)}</td>
+              <td>${item?.date ? `${Math.max(0, Math.round((new Date(sale.date) - new Date(item.date)) / 86400000))} Tage` : "–"}</td>
               ${actionButtons("sale", sale.id)}
             </tr>
           `;
@@ -1528,6 +1709,7 @@ function renderStatistics() {
         </div>
       `).join("")}
     </div>`;
+  renderExtraAnalytics();
 }
 
 // ============================================
@@ -1818,6 +2000,8 @@ updatePurchaseTypeFields();
 const reminderSelect = document.getElementById("reminder-days");
 if (reminderSelect) reminderSelect.value = localStorage.getItem("stockprofit_reminder_days") || "30";
 renderAll();
+applyDashboardWidgets();
+["widget-forecast", "widget-goal"].forEach(id => { const el=document.getElementById(id); if(el) el.checked = localStorage.getItem(`stockprofit_${id}`) !== "0"; });
 initAuthentication();
 
 // ============================================
