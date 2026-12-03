@@ -19,6 +19,16 @@ const GUEST_COUNT_KEY = "stockprofit_guest_created_count_v1";
 const GUEST_LIMIT = 5;
 let isGuest = false;
 
+function qrEnabled() {
+  const key = `stockprofit_qr_enabled_${currentUser?.id || "guest"}`;
+  return localStorage.getItem(key) !== "0";
+}
+function setQREnabled(enabled) {
+  const key = `stockprofit_qr_enabled_${currentUser?.id || "guest"}`;
+  localStorage.setItem(key, enabled ? "1" : "0");
+  document.querySelectorAll('[data-action="qr"]').forEach(button => button.hidden = !enabled);
+}
+
 function emptyData() {
   return { items: [], sales: [], expenses: [] };
 }
@@ -242,6 +252,8 @@ function updateAccountUI(user) {
   if (counter) counter.hidden = !isGuest;
   const supportNav = document.getElementById("support-nav");
   if (supportNav) supportNav.hidden = isGuest;
+  const deleteAccountButton = document.getElementById("delete-account-button");
+  if (deleteAccountButton) deleteAccountButton.hidden = !user;
 }
 
 // Alles zurücksetzen, sobald niemand angemeldet ist.
@@ -333,13 +345,19 @@ async function initAuthentication() {
   document.getElementById("auth-reset").addEventListener("submit", async event => {
     event.preventDefault();
     const email = document.getElementById("reset-email").value.trim();
+    const resetUrl = new URL(window.location.href);
+    resetUrl.search = "?auth=recovery";
+    resetUrl.hash = "";
+    const button = event.submitter;
+    if (button) button.disabled = true;
     const { error } = await supabaseClient.auth.resetPasswordForEmail(email, {
-      redirectTo: window.location.origin + window.location.pathname
+      redirectTo: resetUrl.toString()
     });
     showAuthMessage(
-      error ? error.message : "Wenn ein Konto zu dieser E-Mail existiert, erhältst du eine Nachricht zum Zurücksetzen.",
+      error ? (error.message.includes("rate limit") ? "Zu viele Reset-E-Mails angefordert. Bitte warte etwas und versuche es später erneut." : error.message) : "Wenn ein Konto zu dieser E-Mail existiert, erhältst du eine Nachricht zum Zurücksetzen. Öffne den neuesten Link möglichst direkt nach Erhalt.",
       !!error
     );
+    if (button) button.disabled = false;
   });
 
   document.getElementById("show-signup").addEventListener("click", () => showAuthMode("signup"));
@@ -394,8 +412,10 @@ async function initAuthentication() {
   const { data: sessionData } = await supabaseClient.auth.getSession();
   // Recovery-Hinweis aus der URL auch dann erkennen, wenn der Auth-Callback
   // bereits vor Registrierung des Listeners verarbeitet wurde.
-  const recoveryUrl = /(?:^|[&#])type=recovery(?:&|$)/i.test(window.location.hash) ||
-    new URLSearchParams(window.location.search).get("type") === "recovery";
+  const recoveryParams = new URLSearchParams(window.location.search);
+  const recoveryUrl = recoveryParams.get("auth") === "recovery" ||
+    /(?:^|[&#])type=recovery(?:&|$)/i.test(window.location.hash) ||
+    recoveryParams.get("type") === "recovery";
   if (recoveryUrl && sessionData.session) {
     passwordRecoveryActive = true;
     document.querySelector(".app").hidden = true;
@@ -556,7 +576,7 @@ function actionButtons(type, id) {
   return `
     <td class="actions">
       <button class="row-btn" data-action="edit" data-type="${type}" data-id="${safeId}">Bearbeiten</button>
-      ${type === "item" ? `<button class="row-btn" data-action="qr" data-id="${safeId}">QR</button><button class="row-btn" data-action="duplicate" data-id="${safeId}">Duplizieren</button>` : ""}
+      ${type === "item" ? `<button class="row-btn" data-action="qr" data-id="${safeId}" ${qrEnabled() ? "" : "hidden"}>QR</button><button class="row-btn" data-action="duplicate" data-id="${safeId}">Duplizieren</button>` : ""}
       <button class="row-btn danger" data-action="delete" data-type="${type}" data-id="${safeId}">Löschen</button>
     </td>
   `;
@@ -1236,6 +1256,7 @@ document.getElementById("inventory-table-view")?.addEventListener("click", () =>
 // QR-CODES, ARTIKELDETAILS, DUPLIZIEREN
 // ============================================
 function openItemQR(id) {
+  if (!qrEnabled()) return notify("Die QR-Code-Funktion ist in den Einstellungen deaktiviert.");
   const item = getItem(id); if (!item) return;
   const modal = document.getElementById("qr-modal");
   const host = document.getElementById("qr-code");
@@ -1473,7 +1494,7 @@ function renderInventory() {
           </label>
           <div class="inventory-card-actions">
             <button class="row-btn" data-action="edit" data-type="item" data-id="${escapeHTML(item.id)}">Bearbeiten</button>
-            <button class="row-btn" data-action="qr" data-id="${escapeHTML(item.id)}">QR</button>
+            <button class="row-btn" data-action="qr" data-id="${escapeHTML(item.id)}" ${qrEnabled() ? "" : "hidden"}>QR</button>
             <button class="row-btn" data-action="duplicate" data-id="${escapeHTML(item.id)}">Duplizieren</button>
             <button class="row-btn danger" data-action="delete" data-type="item" data-id="${escapeHTML(item.id)}">Löschen</button>
           </div>
@@ -1795,6 +1816,43 @@ document.getElementById("import-backup")?.addEventListener("change", e => import
 document.getElementById("reminder-days")?.addEventListener("change", e => {
   localStorage.setItem("stockprofit_reminder_days", e.target.value);
   renderDashboardReminders();
+});
+const qrSetting = document.getElementById("qr-enabled");
+if (qrSetting) {
+  qrSetting.checked = qrEnabled();
+  qrSetting.addEventListener("change", () => {
+    setQREnabled(qrSetting.checked);
+    notify(qrSetting.checked ? "QR-Codes aktiviert." : "QR-Codes deaktiviert.");
+    renderInventory();
+  });
+}
+
+// Konto vollständig löschen: Die eigentliche Auth-User-Löschung läuft serverseitig
+// über die Supabase Edge Function, niemals mit einem Service-Role-Key im Browser.
+document.getElementById("delete-account-button")?.addEventListener("click", async () => {
+  if (isGuest || !currentUser) return notify("Für den Gastmodus gibt es kein Konto zu löschen.");
+  const first = confirm("Möchtest du dein StockProfit-Konto wirklich dauerhaft löschen? Alle Cloud-Daten und Support-Anfragen dieses Kontos werden gelöscht. Dieser Vorgang kann nicht rückgängig gemacht werden.");
+  if (!first) return;
+  const second = prompt('Zur Bestätigung bitte „KONTO LÖSCHEN“ eingeben:');
+  if (second !== "KONTO LÖSCHEN") return notify("Löschung abgebrochen.");
+  const button = document.getElementById("delete-account-button");
+  button.disabled = true;
+  button.textContent = "Konto wird gelöscht …";
+  try {
+    const { error } = await supabaseClient.functions.invoke("delete-account");
+    if (error) throw error;
+    localStorage.removeItem(cacheKey(currentUser.id));
+    localStorage.removeItem(`stockprofit_qr_enabled_${currentUser.id}`);
+    localStorage.removeItem(`stockprofit_language_${currentUser.id}`);
+    await supabaseClient.auth.signOut();
+    notify("Dein Konto wurde gelöscht.");
+  } catch (error) {
+    console.error("Konto-Löschung fehlgeschlagen:", error);
+    notify("Konto konnte nicht gelöscht werden. Bitte prüfe, ob die Edge Function eingerichtet ist.");
+  } finally {
+    button.disabled = false;
+    button.textContent = "Konto dauerhaft löschen";
+  }
 });
 
 // ============================================

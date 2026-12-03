@@ -368,8 +368,18 @@
         <label class="settings-field">Erinnerung nach<select id="reminder-days"><option value="14">14 Tagen</option><option value="30" selected>30 Tagen</option><option value="60">60 Tagen</option><option value="90">90 Tagen</option></select></label>
       </div>
       <div class="panel settings-panel">
+        <h3>QR-Codes</h3><p>Lege fest, ob die QR-Code-Schaltflächen bei deinen Artikeln angezeigt werden sollen.</p>
+        <label class="settings-actions"><input type="checkbox" id="qr-enabled" checked> QR-Code-Funktion aktivieren</label>
+        <small>Wenn du die Funktion deaktivierst, werden die QR-Schaltflächen ausgeblendet. Deine Artikel und gespeicherten Daten bleiben unverändert.</small>
+      </div>
+      <div class="panel settings-panel">
         <h3>Dashboard anpassen</h3><p>Wähle, welche Übersichtskarten angezeigt werden.</p>
         <div class="settings-actions"><label><input type="checkbox" id="widget-forecast" checked> Gewinn-Prognose</label><label><input type="checkbox" id="widget-goal" checked> Monatsziel</label></div>
+      </div>
+      <div class="panel settings-panel danger-zone">
+        <h3>Konto</h3><p>Du kannst dein Konto und die damit verbundenen Cloud-Daten dauerhaft löschen.</p>
+        <button class="danger" id="delete-account-button" type="button">Konto dauerhaft löschen</button>
+        <small>Diese Aktion löscht dein Konto, deine gespeicherten Artikeldaten und deine Support-Anfragen. Sie kann nicht rückgängig gemacht werden.</small>
       </div>
       <div class="panel settings-panel">
         <h3>Berichte & Rechtliches</h3><p>Speichere deine Auswertungen als PDF oder öffne die rechtlichen Informationen.</p>
@@ -379,7 +389,7 @@
         <h3>App installieren</h3><p>Installiere StockProfit wie eine App auf Handy oder Laptop. Neue Versionen lädt die App selbst.</p>
         <div class="settings-actions"><button class="primary" id="install-app" type="button" hidden>⬇ App installieren</button></div>
         <small>iPhone/iPad: In Safari auf „Teilen“ tippen und „Zum Home-Bildschirm“ wählen. Android: Im Chrome-Menü „App installieren“ wählen. Laptop (Chrome/Edge): Symbol in der Adressleiste anklicken oder im Menü „App installieren“ wählen.</small>
-        <small>StockProfit Version 1.6.0</small>
+        <small>StockProfit Version 1.6.1</small>
       </div>
     </section>
 
@@ -400,7 +410,16 @@
 </div>
 <div id="qr-modal" class="modal" hidden><div class="modal-card qr-card"><button class="modal-close" type="button" data-close-modal="qr-modal">✕</button><h3 id="qr-title">Artikel-QR-Code</h3><div id="qr-code"></div><p id="qr-description"></p><div class="modal-actions"><button class="ghost" id="qr-print" type="button">QR-Code drucken</button><button class="primary" type="button" data-close-modal="qr-modal">Schließen</button></div></div></div>
 <div id="item-detail-modal" class="modal" hidden><div class="modal-card"><button class="modal-close" type="button" data-close-modal="item-detail-modal">✕</button><div id="item-detail-content"></div></div></div>
-<div id="legal-modal" class="modal" hidden><div class="modal-card"><button class="modal-close" type="button" data-close-modal="legal-modal">✕</button><h3>Impressum & Datenschutz</h3><p><strong>Impressum</strong></p><p>Angaben zum Anbieter müssen vom Betreiber ergänzt werden, bevor StockProfit öffentlich geschäftlich angeboten wird.</p><p><strong>Datenschutz</strong></p><p>StockProfit speichert angemeldete Nutzerdaten in Supabase. Im Gastmodus bleiben Daten lokal im Browser. Support-Anfragen werden nur für angemeldete Konten angeboten. Bitte ergänze vor einem öffentlichen Start die vollständigen Angaben zum Verantwortlichen, Kontakt, Hosting, Speicherdauer und Betroffenenrechten.</p></div></div>
+<div id="legal-modal" class="modal" hidden><div class="modal-card legal-card"><button class="modal-close" type="button" data-close-modal="legal-modal">✕</button><h3>Impressum & Datenschutz</h3>
+<p><strong>Impressum</strong></p><p><strong>Betreiber / Verantwortlicher:</strong> [Vollständiger Name des rechtlichen Betreibers ergänzen]</p><p><strong>Anschrift:</strong> [Vollständige ladungsfähige Anschrift ergänzen]</p><p><strong>E-Mail:</strong> [Kontakt-E-Mail ergänzen]</p>
+<p><strong>Datenschutzhinweise</strong></p><p><strong>Verantwortlicher:</strong> [Name und Kontaktdaten des Verantwortlichen ergänzen].</p>
+<p><strong>Welche Daten verarbeitet werden:</strong> Bei Registrierung werden E-Mail-Adresse und Authentifizierungsdaten verarbeitet. Bei angemeldeter Nutzung werden die von dir eingegebenen Artikel-, Einkaufs-, Verkaufs- und Ausgabendaten sowie Support-Anfragen und freiwillig hochgeladene Screenshots gespeichert. Im Gastmodus werden deine Daten lokal im Speicher deines Browsers abgelegt.</p>
+<p><strong>Zwecke:</strong> Bereitstellung der App, Anmeldung und Kontoverwaltung, Synchronisierung deiner Daten sowie Bearbeitung von Support-Anfragen.</p>
+<p><strong>Dienstleister / Hosting:</strong> Die App wird über GitHub Pages bereitgestellt. Anmeldung und Cloud-Datenspeicherung erfolgen über Supabase. Beim Laden der QR-Code-Bibliothek wird außerdem ein Skript von cdnjs.cloudflare.com eingebunden. Die konkreten Anbieterangaben, Serverstandorte, Vertragsgrundlagen und ggf. Drittlandübermittlungen müssen vom Betreiber geprüft und ergänzt werden.</p>
+<p><strong>Speicherdauer und Löschung:</strong> Cloud-Daten bleiben grundsätzlich gespeichert, bis du sie löschst oder dein Konto löschst. Gastdaten bleiben im Browser gespeichert, bis du sie entfernst oder die Browserdaten löschst. Die Funktion „Konto dauerhaft löschen“ entfernt nach erfolgreicher Einrichtung auch die zugehörigen Cloud-Daten und Support-Anfragen.</p>
+<p><strong>Deine Rechte:</strong> Je nach anwendbarem Datenschutzrecht hast du insbesondere Rechte auf Auskunft, Berichtigung, Löschung, Einschränkung der Verarbeitung und Datenübertragbarkeit sowie ein Beschwerderecht bei einer Datenschutzaufsichtsbehörde. Anfragen bitte an die oben einzutragende Kontaktadresse richten.</p>
+<p><strong>Cookies / lokaler Speicher:</strong> StockProfit verwendet den lokalen Browserspeicher für Gastdaten, Einstellungen und einen lokalen Zwischenspeicher angemeldeter Kontodaten. Supabase verwendet erforderliche Authentifizierungsmechanismen für die Anmeldung.</p>
+<p><em>Wichtiger Hinweis: Diese Texte sind ein ausfüllbarer Entwurf und noch keine fertige rechtliche Prüfung. Vor einer öffentlichen Bereitstellung müssen Betreiber, Anschrift, Kontakt, konkrete Supabase-Region, Rechtsgrundlagen, Auftragsverarbeitung und alle tatsächlichen Datenflüsse geprüft und ergänzt werden.</em></p></div></div>
 <div id="update-banner" class="update-banner" hidden>
   <span>Neue Version verfügbar.</span>
   <button id="update-reload" class="primary" type="button">Jetzt aktualisieren</button>

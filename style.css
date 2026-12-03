@@ -1072,3 +1072,12 @@ textarea:focus { border-color: var(--green); box-shadow: 0 0 0 3px #64dca01a; }
 @media print{body{background:#fff;color:#111}.sidebar,.topbar,.nav-item,.settings-actions,.logout-button{display:none!important}.main{margin:0;padding:0}.page{display:none!important}#statistics.page{display:block!important}.panel,.stat-card{break-inside:avoid;background:#fff;color:#111;border:1px solid #ccc}}
 
 .logo-mark{position:relative;display:flex;align-items:center;justify-content:center;gap:0;overflow:hidden;background:linear-gradient(135deg,#83f2b5,#2b9d68);color:#082115;font-size:16px;letter-spacing:-2px}.logo-mark span{font-weight:900;transform:translateX(1px)}.logo-mark b{font-weight:900;transform:translateX(-1px)}.logo-mark i{display:block;width:2px;height:20px;background:#0a3823;transform:rotate(18deg);margin:0 1px}
+
+/* StockProfit 1.6.1: Kontosicherheit und Rechtliches */
+button.danger { background: rgba(190, 55, 55, .12); color: var(--red); border: 1px solid rgba(190, 55, 55, .35); padding: 11px 15px; border-radius: 10px; cursor: pointer; }
+button.danger:hover { background: rgba(190, 55, 55, .2); }
+button.danger:disabled { opacity: .6; cursor: wait; }
+.legal-card { max-width: 760px; max-height: 85vh; overflow-y: auto; line-height: 1.6; }
+.legal-card p { margin: 10px 0; color: var(--muted); }
+.legal-card strong { color: var(--text); }
+#delete-account-button[hidden], [data-action="qr"][hidden] { display: none !important; }
