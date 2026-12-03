@@ -314,7 +314,18 @@ async function initAuthentication() {
   });
 
   const { data: sessionData } = await supabaseClient.auth.getSession();
-  if (!passwordRecoveryActive) await handleAuthSession(sessionData.session);
+  // Recovery-Hinweis aus der URL auch dann erkennen, wenn der Auth-Callback
+  // bereits vor Registrierung des Listeners verarbeitet wurde.
+  const recoveryUrl = /(?:^|[&#])type=recovery(?:&|$)/i.test(window.location.hash) ||
+    new URLSearchParams(window.location.search).get("type") === "recovery";
+  if (recoveryUrl && sessionData.session) {
+    passwordRecoveryActive = true;
+    document.querySelector(".app").hidden = true;
+    document.getElementById("auth-screen").hidden = false;
+    showAuthMode("update-password");
+  } else if (!passwordRecoveryActive) {
+    await handleAuthSession(sessionData.session);
+  }
 }
 
 function money(value) {
@@ -1652,20 +1663,34 @@ async function loadAdminSupportTickets() {
     return;
   }
   if (!tickets?.length) { host.innerHTML = "<p>Noch keine Support-Anfragen vorhanden.</p>"; return; }
-  host.innerHTML = tickets.map(t => `
-    <article class="support-ticket admin-ticket" data-ticket-id="${escapeHTML(t.id)}">
-      <div class="support-ticket-head"><div><span class="ticket-category">${escapeHTML(t.category)} · ${formatDate(String(t.created_at || "").slice(0,10))}</span><h4>${escapeHTML(t.subject)}</h4><small>Nutzer-ID: ${escapeHTML(t.user_id)}</small></div><span class="ticket-status">${escapeHTML(t.status || "Offen")}</span></div>
-      <p>${escapeHTML(t.message)}</p>
-      ${t.screenshot_data ? `<img class="ticket-shot" src="${escapeHTML(t.screenshot_data)}" alt="Screenshot des Nutzers">` : ""}
-      <label>Status<select class="admin-ticket-status"><option ${t.status === "Offen" ? "selected" : ""}>Offen</option><option ${t.status === "In Bearbeitung" ? "selected" : ""}>In Bearbeitung</option><option ${t.status === "Gelöst" ? "selected" : ""}>Gelöst</option></select></label>
-      <label>Deine Antwort<textarea class="admin-ticket-reply" rows="3" maxlength="5000" placeholder="Antwort an den Nutzer …">${escapeHTML(t.admin_reply || "")}</textarea></label>
-      <button class="primary admin-ticket-save" type="button">Antwort und Status speichern</button>
-    </article>`).join("");
+  host.innerHTML = tickets.map(t => {
+    const status = t.status || "Offen";
+    const statusClass = status === "Gelöst" ? "resolved" : status === "In Bearbeitung" ? "progress" : "open";
+    return `
+    <details class="admin-ticket-compact" data-ticket-id="${escapeHTML(t.id)}">
+      <summary class="admin-ticket-summary">
+        <span class="admin-ticket-summary-main">
+          <strong>${escapeHTML(t.subject)}</strong>
+          <small>${escapeHTML(t.category)} · ${formatDate(String(t.created_at || "").slice(0,10))}</small>
+        </span>
+        <span class="ticket-status status-${statusClass}">${escapeHTML(status)}</span>
+        <span class="admin-ticket-chevron" aria-hidden="true">⌄</span>
+      </summary>
+      <div class="admin-ticket-content">
+        <small class="admin-ticket-user">Nutzer-ID: ${escapeHTML(t.user_id)}</small>
+        <p>${escapeHTML(t.message)}</p>
+        ${t.screenshot_data ? `<img class="ticket-shot" src="${escapeHTML(t.screenshot_data)}" alt="Screenshot des Nutzers">` : ""}
+        <label>Status<select class="admin-ticket-status"><option ${status === "Offen" ? "selected" : ""}>Offen</option><option ${status === "In Bearbeitung" ? "selected" : ""}>In Bearbeitung</option><option ${status === "Gelöst" ? "selected" : ""}>Gelöst</option></select></label>
+        <label>Deine Antwort<textarea class="admin-ticket-reply" rows="3" maxlength="5000" placeholder="Antwort an den Nutzer …">${escapeHTML(t.admin_reply || "")}</textarea></label>
+        <button class="primary admin-ticket-save" type="button">Antwort und Status speichern</button>
+      </div>
+    </details>`;
+  }).join("");
 }
 
 async function saveAdminTicket(button) {
   if (!isStockProfitAdmin()) return notify("Keine Berechtigung für die Support-Verwaltung.");
-  const card = button.closest(".admin-ticket");
+  const card = button.closest(".admin-ticket-compact");
   const id = card?.dataset.ticketId;
   if (!id) return;
   button.disabled = true;

@@ -1014,3 +1014,54 @@ textarea:focus { border-color: var(--green); box-shadow: 0 0 0 3px #64dca01a; }
 .admin-ticket select, .admin-ticket textarea { width: 100%; }
 .admin-ticket-save { justify-self: start; }
 .ticket-shot { display: block; max-width: min(100%, 520px); max-height: 360px; object-fit: contain; border: 1px solid var(--border); border-radius: 9px; margin-top: 12px; }
+
+
+/* StockProfit 1.5.1 – kompakte Admin-Support-Ticketliste */
+.admin-ticket-compact {
+  margin: 0 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.admin-ticket-summary {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 13px 15px;
+  cursor: pointer;
+  list-style: none;
+}
+.admin-ticket-summary::-webkit-details-marker { display: none; }
+.admin-ticket-summary-main {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+.admin-ticket-summary-main strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+.admin-ticket-summary-main small,
+.admin-ticket-user { color: var(--muted); font-size: 11px; }
+.admin-ticket-chevron { color: var(--muted); transition: transform .18s ease; }
+.admin-ticket-compact[open] .admin-ticket-chevron { transform: rotate(180deg); }
+.admin-ticket-content {
+  padding: 0 15px 16px;
+  border-top: 1px solid var(--border);
+}
+.admin-ticket-content > p { white-space: pre-wrap; line-height: 1.55; }
+.admin-ticket-content label { display: block; margin-top: 12px; }
+.admin-ticket-content select,
+.admin-ticket-content textarea { width: 100%; margin-top: 6px; }
+.admin-ticket-content .admin-ticket-save { margin-top: 12px; }
+.ticket-status.status-resolved { color: var(--green); }
+.ticket-status.status-progress { color: #e8c477; }
+.ticket-status.status-open { color: var(--muted); }
+@media (max-width: 600px) {
+  .admin-ticket-summary { gap: 8px; padding: 12px 10px; }
+  .admin-ticket-summary-main strong { max-width: 48vw; }
+}
