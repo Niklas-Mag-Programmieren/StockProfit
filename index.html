@@ -1,262 +1,434 @@
 <!DOCTYPE html>
 <html lang="de">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Klassenkasse</title>
-    <meta name="theme-color" content="#1d4ed8">
-    <meta name="description" content="Klassenkasse – Beiträge und Ausgaben einfach verwalten.">
-    <link rel="manifest" href="./manifest.webmanifest">
-    <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
-    <link rel="apple-touch-icon" href="./icons/icon-192.png">
-    <meta name="apple-mobile-web-app-capable" content="yes">
-    <meta name="apple-mobile-web-app-status-bar-style" content="default">
-    <meta name="apple-mobile-web-app-title" content="Klassenkasse">
-    <script>
-        // Gespeichertes Design sofort setzen, damit nichts flackert
-        (function () {
-            var design = "finanz";
-            try {
-                design = localStorage.getItem("klassenkasse_design");
-                if (design !== "bunt" && design !== "finanz" && design !== "dunkel") {
-                    design = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dunkel" : "finanz";
-                }
-            } catch (fehler) {
-                design = "finanz";
-            }
-            document.documentElement.setAttribute("data-theme", design);
-        })();
-    </script>
-    <link rel="stylesheet" href="style.css">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>StockProfit – Reselling Manager</title>
+  <meta name="description" content="Verwalte Listings, Einkäufe, Verkäufe und Gewinne mit StockProfit.">
+  <meta name="theme-color" content="#0b0f0e">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="StockProfit">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" type="image/png" href="icon-192.webp">
+  <link rel="apple-touch-icon" href="apple-touch-icon.webp">
+  <link rel="stylesheet" href="style.css">
 </head>
 <body>
-    <div class="pwa-aktionen" aria-label="App-Funktionen">
-        <button type="button" id="install-app" class="pwa-install-button" aria-label="Klassenkasse installieren" title="App installieren">⬇ <span>App installieren</span></button>
+<section id="auth-screen" class="auth-screen">
+  <div class="auth-card">
+    <div class="auth-brand">
+      <div class="brand-icon logo-mark"><span>S</span><i></i><b>P</b></div>
+      <div>Stock<span>Profit</span><small>RESELLING MANAGER</small></div>
     </div>
-    <div id="pwa-update-banner" class="pwa-update-banner" hidden role="status" aria-live="polite">
-        <span>✨ Ein Update für die Klassenkasse ist verfügbar.</span>
-        <button type="button" id="pwa-update-button">Jetzt aktualisieren</button>
-        <button type="button" id="pwa-update-later" class="pwa-update-later" aria-label="Später">✕</button>
+    <h1 id="auth-title">Willkommen zurück</h1>
+    <p>Verwalte dein Reselling-Business an einem Ort.</p>
+
+    <div id="auth-choice" class="auth-choice">
+      <button class="primary auth-submit" type="button" id="choose-login">Anmelden / Registrieren</button>
+      <button class="ghost auth-submit" type="button" id="choose-guest">Ohne Anmeldung fortfahren</button>
+      <small>5 kostenlose Listings testen – alle normalen Funktionen inklusive.</small>
     </div>
 
-    <!-- DESIGN AUSWÄHLEN -->
-    <div class="theme-wahl" role="group" aria-label="Design auswählen">
-        <span class="theme-label">Design wählen:</span>
-        <button type="button" data-design="bunt" aria-pressed="false">🎨 Bunt</button>
-        <button type="button" data-design="finanz" aria-pressed="false">💼 Finanz</button>
-        <button type="button" data-design="dunkel" aria-pressed="false">🌙 Dunkel</button>
+    <form id="auth-login" hidden>
+      <label>E-Mail-Adresse<input id="login-email" type="email" autocomplete="email" required placeholder="name@beispiel.de"></label>
+      <label>Passwort<input id="login-password" type="password" autocomplete="current-password" required placeholder="Dein Passwort"></label>
+      <button class="primary auth-submit" type="submit">Anmelden</button>
+      <button class="auth-link" type="button" id="show-reset">Passwort vergessen?</button>
+      <div class="auth-switch">Noch kein Konto? <button class="auth-link" type="button" id="show-signup">Jetzt registrieren</button></div>
+    </form>
+
+    <form id="auth-signup" hidden>
+      <label>E-Mail-Adresse<input id="signup-email" type="email" autocomplete="email" required placeholder="name@beispiel.de"></label>
+      <label>Passwort<input id="signup-password" type="password" autocomplete="new-password" minlength="8" required placeholder="Mindestens 8 Zeichen"></label>
+      <button class="primary auth-submit" type="submit">Konto erstellen</button>
+      <div class="auth-switch">Schon ein Konto? <button class="auth-link" type="button" id="show-login-from-signup">Anmelden</button></div>
+    </form>
+
+    <form id="auth-reset" hidden>
+      <label>E-Mail-Adresse<input id="reset-email" type="email" autocomplete="email" required placeholder="name@beispiel.de"></label>
+      <button class="primary auth-submit" type="submit">Link anfordern</button>
+      <div class="auth-switch"><button class="auth-link" type="button" id="show-login-from-reset">Zurück zur Anmeldung</button></div>
+    </form>
+    <form id="auth-update-password" hidden>
+      <label>Neues Passwort<input id="new-password" type="password" autocomplete="new-password" minlength="8" required placeholder="Mindestens 8 Zeichen"></label>
+      <label>Neues Passwort wiederholen<input id="confirm-new-password" type="password" autocomplete="new-password" minlength="8" required placeholder="Passwort wiederholen"></label>
+      <button class="primary auth-submit" type="submit">Passwort speichern</button>
+    </form>
+    <div id="auth-message" class="auth-message" aria-live="polite"></div>
+  </div>
+</section>
+<div class="app" hidden>
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-icon logo-mark"><span>S</span><i></i><b>P</b></div>
+      <div>Stock<span>Profit</span><small>RESELLING MANAGER</small></div>
     </div>
 
-    <!-- LOGIN / REGISTRIERUNG -->
-    <div id="authBereich">
-        <h1>Klassenkasse</h1>
-        <div id="anmeldeFormular" class="auth-box">
-            <p class="auth-hinweis">Melde dich mit deiner E-Mail-Adresse an. Darüber kannst du auch dein Passwort zurücksetzen.</p>
-            <label for="emailInput">E-Mail-Adresse</label>
-            <input type="email" id="emailInput" placeholder="name@beispiel.de" autocomplete="email" inputmode="email" maxlength="254">
-            <label for="passwortInput">Passwort (mindestens 8 Zeichen)</label>
-            <input type="password" id="passwortInput" placeholder="Dein Passwort" autocomplete="current-password" maxlength="128">
-            <div class="auth-buttons">
-                <button type="button" onclick="registrieren()">Konto erstellen</button>
-                <button type="button" onclick="anmelden()">Anmelden</button>
-            </div>
-            <button type="button" id="passwortVergessenButton" class="text-knopf">Passwort vergessen?</button>
-            <div class="gast-box">
-                <p class="auth-hinweis">Du willst kein Konto? Dann nutze die App ohne Anmeldung. Deine Daten bleiben nur auf diesem Gerät und in diesem Browser gespeichert.</p>
-                <button type="button" id="gastModusButton" class="gast-knopf">Ohne Anmeldung nutzen (nur lokal)</button>
-            </div>
-            <p id="authFehler" class="auth-meldung" role="status" aria-live="polite"></p>
+    <div class="nav-label">MENU</div>
+    <nav>
+      <button class="nav-item active" data-page="dashboard">▦ <span>Dashboard</span></button>
+      <button class="nav-item" data-page="inventory">▣ <span>Lagerbestand</span></button>
+      <button class="nav-item" data-page="purchases">＋ <span>Einkäufe</span></button>
+      <button class="nav-item" data-page="sales">↗ <span>Verkäufe</span></button>
+      <button class="nav-item" data-page="expenses">€ <span>Ausgaben</span></button>
+      <button class="nav-item" data-page="statistics">▥ <span>Statistiken</span></button>
+      <button class="nav-item" id="support-nav" data-page="support">♡ <span>Support</span></button>
+      <button class="nav-item" data-page="settings">⚙ <span>Einstellungen</span></button>
+    </nav>
+
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div>
+        <div class="eyebrow">DEIN RESELLING BUSINESS</div>
+        <h1 id="page-title">Dashboard</h1>
+      </div>
+      <div class="top-right">
+        <span id="auth-user-email" class="account-email"></span><span id="guest-listing-counter" class="guest-counter" hidden></span>
+<button id="logout-button" class="logout-button" type="button">Abmelden</button>
+        <span class="platform">● Vinted</span>
+       <div class="avatar" id="avatar">?</div>
+      </div>
+    </header>
+
+    <section id="dashboard" class="page active">
+      <div class="welcome">
+        <div>
+          <h2>Willkommen zurück! 👋</h2>
+          <p>Hier ist die Übersicht deines Reselling-Business.</p>
         </div>
-        <form id="passwortVergessenForm" class="auth-box versteckt">
-            <h2>Passwort zurücksetzen</h2>
-            <p class="auth-hinweis">Gib deine E-Mail-Adresse ein. Wir schicken dir einen Link, mit dem du ein neues Passwort festlegen kannst.</p>
-            <label for="wiederherstellungEmailInput">E-Mail-Adresse</label>
-            <input type="email" id="wiederherstellungEmailInput" autocomplete="email" inputmode="email" maxlength="254" required>
-            <button type="submit" id="passwortLinkButton">Link senden</button>
-            <button type="button" id="zurAnmeldungButton" class="text-knopf">Zurück zur Anmeldung</button>
-            <p id="passwortResetMeldung" class="auth-meldung" role="status" aria-live="polite"></p>
+        <button class="primary" onclick="showPage('purchases')">＋ Artikel hinzufügen</button>
+      </div>
+
+      <div class="stats-grid">
+        <div class="stat-card">
+          <div class="stat-heading">Gesamtumsatz <span>↗</span></div>
+          <div class="stat-value" id="total-revenue">0,00 €</div>
+          <div class="stat-note">Alle abgeschlossenen Verkäufe</div>
+        </div>
+        <div class="stat-card highlight">
+          <div class="stat-heading">Nettogewinn <span>✦</span></div>
+          <div class="stat-value green" id="total-profit">0,00 €</div>
+          <div class="stat-note">Nach erfassten Kosten</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-heading">Verkäufe <span>↗</span></div>
+          <div class="stat-value" id="total-sales">0</div>
+          <div class="stat-note">Abgeschlossene Verkäufe</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-heading">Lagerbestand <span>▣</span></div>
+          <div class="stat-value" id="total-stock">0</div>
+          <div class="stat-note">Artikel verfügbar</div>
+        </div>
+      </div>
+
+      <div class="panel reminder-panel">
+        <div class="panel-header"><div><h3>Erinnerungen</h3><p>Artikel, um die du dich kümmern könntest</p></div><span class="reminder-count" id="reminder-count">0</span></div>
+        <div id="dashboard-reminders" class="reminder-list"><p>Alles im Blick – aktuell keine Erinnerungen.</p></div>
+      </div>
+
+      <div class="dashboard-extra-grid">
+        <div class="panel" id="forecast-widget"><div class="panel-header"><div><h3>Gewinn-Prognose</h3><p>Möglicher Gewinn, wenn deine offenen Artikel verkauft werden</p></div></div><strong class="forecast-value" id="forecast-value">0,00 €</strong><small id="forecast-note">Trage bei Artikeln einen erwarteten Verkaufspreis ein.</small></div>
+        <div class="panel" id="goal-widget"><div class="panel-header"><div><h3>Monatsziel</h3><p>Dein Gewinnziel für diesen Monat</p></div></div><div class="goal-row"><strong id="goal-progress-text">0 %</strong><input id="monthly-goal-input" type="number" min="1" step="1" placeholder="Ziel in €"></div><div class="goal-track"><div id="goal-progress-bar"></div></div><small id="goal-progress-note">Lege dein Monatsziel fest.</small></div>
+      </div>
+
+      <div class="content-grid">
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <h3>Letzte Verkäufe</h3>
+              <p>Deine zuletzt verkauften Artikel</p>
+            </div>
+            <button class="text-button" onclick="showPage('sales')">Alle ansehen →</button>
+          </div>
+          <div id="recent-sales" class="table-wrap"></div>
+        </div>
+
+        <div class="panel quick-panel">
+          <h3>Schnellzugriff</h3>
+          <p>Was möchtest du machen?</p>
+          <button class="quick-action" onclick="showPage('purchases')">
+            <span class="quick-icon">＋</span>
+            <span><b>Einkauf erfassen</b><small>Neuen Artikel hinzufügen</small></span>→
+          </button>
+          <button class="quick-action" onclick="showPage('sales')">
+            <span class="quick-icon">↗</span>
+            <span><b>Verkauf eintragen</b><small>Verkauf dokumentieren</small></span>→
+          </button>
+          <button class="quick-action" onclick="showPage('expenses')">
+            <span class="quick-icon">€</span>
+            <span><b>Ausgabe eintragen</b><small>Weitere Kosten erfassen</small></span>→
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <section id="inventory" class="page">
+      <div class="section-intro">
+        <div><h2>Dein Lager</h2><p>Verwalte deine Weiterverkaufsware und Kleidung aus deinem eigenen Kleiderschrank.</p></div>
+      </div>
+<div class="panel">
+  <div class="toolbar inventory-toolbar">
+    <input id="inventory-search" type="search" placeholder="Artikel oder Marke suchen …">
+    <select id="inventory-type-filter" aria-label="Artikelart filtern">
+      <option value="all">Alle Artikelarten</option>
+      <option value="resale">Weiterverkaufsware</option>
+      <option value="personal">Eigener Kleiderschrank</option>
+    </select>
+    <select id="inventory-filter" aria-label="Verkaufsstatus filtern">
+      <option value="all">Alle Status</option>
+      <option value="available">Nicht verkauft</option>
+      <option value="sold">Verkauft</option>
+    </select>
+    <select id="inventory-sort" aria-label="Sortierung">
+      <option value="newest">Neueste zuerst</option>
+      <option value="oldest">Älteste zuerst</option>
+      <option value="price-high">Höchster Einkaufspreis</option>
+      <option value="price-low">Niedrigster Einkaufspreis</option>
+      <option value="name">Name A–Z</option>
+    </select>
+    <div class="view-toggle" aria-label="Ansicht wählen">
+      <button type="button" class="view-btn active" id="inventory-grid-view">Kacheln</button>
+      <button type="button" class="view-btn" id="inventory-table-view">Tabelle</button>
+    </div>
+  </div>
+  <div id="inventory-grid" class="inventory-grid"></div>
+  <div id="inventory-table" class="table-wrap" hidden></div>
+</div>
+    </section>
+
+    <section id="purchases" class="page">
+      <div class="section-intro">
+        <div><h2>Einkäufe</h2><p>Erfasse neue Weiterverkaufsware oder Artikel aus deinem privaten Kleiderschrank.</p></div>
+      </div>
+      <div class="panel form-panel">
+        <h3>Neuen Artikel erfassen</h3>
+        <form id="purchase-form">
+          <div class="form-grid">
+            <label>Artikelname<input id="purchase-name" required placeholder="z. B. Adidas Jogginghose"></label>
+            <label>Marke<input id="purchase-brand" placeholder="z. B. Adidas"></label>
+            <label>Artikelart
+              <select id="purchase-item-type">
+                <option value="resale">Für den Weiterverkauf gekauft</option>
+                <option value="personal">Aus meinem eigenen Kleiderschrank</option>
+              </select>
+            </label>
+            <label id="purchase-price-field">Einkaufspreis (€)<input id="purchase-price" type="number" min="0" step="0.01" required placeholder="0,00"></label>
+            <label id="purchase-shipping-field">Einkaufsversand (€)<input id="purchase-shipping" type="number" min="0" step="0.01" value="0"></label>
+            <label>Einkaufs-/Besitzdatum<input id="purchase-date" type="date" required></label>
+            <label>Erwarteter Verkaufspreis (€)<input id="purchase-expected-price" type="number" min="0" step="0.01" placeholder="Optional"></label>
+            <label>Barcode / Artikelnummer<input id="purchase-barcode" maxlength="80" placeholder="Optional"></label>
+            <label class="full">Notizen<textarea id="purchase-notes" rows="2" maxlength="1000" placeholder="z. B. Zustand, Größe, Besonderheiten …"></textarea></label>
+            <label id="purchase-platform-field">Einkaufsplattform
+              <select id="purchase-platform">
+                <option>Vinted</option><option>Kleinanzeigen</option><option>eBay</option><option>Sonstige</option>
+              </select>
+            </label>
+            <p id="personal-item-note" class="full personal-item-note" hidden>Dieser Artikel stammt aus deinem privaten Besitz. Es werden keine Einkaufskosten für dein Reselling berechnet.</p>
+
+            <label class="full">Foto (optional)
+              <input id="purchase-image" type="file" accept="image/*" multiple>
+              <img id="purchase-image-preview" class="image-preview" alt="Vorschau" hidden>
+            </label>
+
+          </div>
+          <button class="primary" type="submit">＋ Artikel speichern</button>
         </form>
-        <form id="passwortNeuForm" class="auth-box versteckt">
-            <h2>Neues Passwort festlegen</h2>
-            <p class="auth-hinweis">Wähle ein neues Passwort mit mindestens 8 Zeichen.</p>
-            <label for="neuesPasswortInput">Neues Passwort</label>
-            <input type="password" id="neuesPasswortInput" autocomplete="new-password" minlength="8" maxlength="128" required>
-            <label for="neuesPasswortWiederholungInput">Neues Passwort wiederholen</label>
-            <input type="password" id="neuesPasswortWiederholungInput" autocomplete="new-password" minlength="8" maxlength="128" required>
-            <button type="submit" id="passwortNeuButton">Passwort speichern</button>
-            <p id="passwortNeuMeldung" class="auth-meldung" role="status" aria-live="polite"></p>
+      </div>
+      <div class="panel">
+        <div class="panel-header"><h3>Alle Einkäufe</h3></div>
+        <div id="purchases-table" class="table-wrap"></div>
+      </div>
+    </section>
+
+    <section id="sales" class="page">
+      <div class="section-intro">
+        <div><h2>Verkäufe</h2><p>Erfasse Verkäufe und behalte deinen Gewinn im Blick.</p></div>
+      </div>
+      <div class="panel form-panel">
+        <h3>Neuen Verkauf erfassen</h3>
+        <form id="sale-form">
+          <div class="form-grid">
+            <label>Verkaufter Artikel<select id="sale-item" required></select></label>
+            <label>Verkaufspreis (€)<input id="sale-price" type="number" min="0" step="0.01" required placeholder="0,00"></label>
+            <label>Verkaufsgebühren (€)<input id="sale-fees" type="number" min="0" step="0.01" value="0"></label>
+            <label>Deine Versandkosten (€)<input id="sale-shipping" type="number" min="0" step="0.01" value="0"></label>
+            <label id="sale-share-field" hidden>Dein Anteil am Erlös nach Gebühren und Versand (%)<input id="sale-share-percent" type="number" min="1" max="100" step="1" value="100"><small>Zum Beispiel 50 %, wenn du den Erlös mit deinen Eltern teilst.</small></label>
+            <label>Verkaufsdatum<input id="sale-date" type="date" required></label>
+            <label>Plattform
+              <select id="sale-platform">
+                <option>Vinted</option><option>Kleinanzeigen</option><option>eBay</option><option>Sonstige</option>
+              </select>
+            </label>
+          </div>
+          <div class="profit-preview">
+            Voraussichtlicher Gewinn:
+            <strong id="sale-preview">0,00 €</strong>
+          </div>
+          <button class="primary" type="submit">↗ Verkauf speichern</button>
         </form>
-    </div>
+      </div>
+      <div class="panel">
+        <div class="panel-header"><h3>Verkaufshistorie</h3></div>
+        <div id="sales-table" class="table-wrap"></div>
+      </div>
+    </section>
 
-    <!-- KASSEN-ÜBERSICHT (nach dem Login) -->
-    <div id="kassenBereich" class="versteckt">
-        <h1>Deine Klassenkassen</h1>
-        <button onclick="abmelden()" class="abmelden-btn">Abmelden</button>
-        <div class="gast-hinweis" role="note">
-            <strong>Gastmodus:</strong> Deine Daten liegen nur auf diesem Gerät. Wenn du den Browserspeicher löschst, sind sie weg. Lade deshalb regelmäßig den Bericht herunter. Für den Zugriff von mehreren Geräten tippe auf „Abmelden“ und erstelle ein Konto.
+    <section id="expenses" class="page">
+      <div class="section-intro">
+        <div><h2>Ausgaben</h2><p>Zusätzliche Kosten deines Reselling-Business.</p></div>
+      </div>
+      <div class="panel form-panel">
+        <h3>Neue Ausgabe erfassen</h3>
+        <form id="expense-form">
+          <div class="form-grid">
+            <label>Beschreibung<input id="expense-name" required placeholder="z. B. Verpackungsmaterial"></label>
+            <label>Betrag (€)<input id="expense-amount" type="number" min="0.01" step="0.01" required placeholder="0,00"></label>
+            <label>Kategorie
+              <select id="expense-category">
+                <option>Verpackung</option><option>Werbung</option><option>Sonstiges</option>
+              </select>
+            </label>
+            <label>Datum<input id="expense-date" type="date" required></label>
+          </div>
+          <button class="primary" type="submit">＋ Ausgabe speichern</button>
+        </form>
+      </div>
+      <div class="panel">
+        <div class="panel-header"><h3>Alle Ausgaben</h3></div>
+        <div id="expenses-table" class="table-wrap"></div>
+      </div>
+    </section>
+
+    <section id="statistics" class="page">
+      <div class="section-intro">
+        <div><h2>Statistiken</h2><p>Analysiere deine bisherigen Ergebnisse.</p></div>
+      </div>
+      <div class="stats-grid">
+        <div class="stat-card"><div class="stat-heading">Gesamtumsatz</div><div class="stat-value" id="stats-revenue">0,00 €</div></div>
+        <div class="stat-card"><div class="stat-heading">Gesamtgewinn</div><div class="stat-value green" id="stats-profit">0,00 €</div></div>
+        <div class="stat-card"><div class="stat-heading">Gesamteinkäufe</div><div class="stat-value" id="stats-purchases">0,00 €</div></div>
+        <div class="stat-card"><div class="stat-heading">Sonstige Ausgaben</div><div class="stat-value" id="stats-expenses">0,00 €</div></div>
+      </div>
+      <div class="panel finance-breakdown-panel">
+        <div class="panel-header"><div><h3>Deine Geldübersicht</h3><p>Getrennt nach Reselling, eigener Kleidung und Elternanteil</p></div></div>
+        <div class="finance-breakdown-grid">
+          <div class="finance-breakdown-card"><span>💰 Geld durch Reselling</span><strong id="stats-resale-money">0,00 €</strong><small>Gewinn aus verkaufter Weiterverkaufsware</small></div>
+          <div class="finance-breakdown-card"><span>👕 Geld durch Kleiderschrank</span><strong id="stats-personal-money">0,00 €</strong><small>Dein Anteil aus eigener Kleidung</small></div>
+          <div class="finance-breakdown-card"><span>👨‍👩‍👦 Geld für deine Eltern</span><strong id="stats-parents-money">0,00 €</strong><small>Anteil deiner Eltern aus geteilten Verkäufen</small></div>
         </div>
-        <details class="konto-datenschutz-box">
-            <summary>Konto & Datenschutz</summary>
-            <p id="kontoEmailAnzeige"></p>
-            <hr>
-            <h3>Konto und alle Daten löschen</h3>
-            <p>Dadurch werden dein Konto, alle Klassenkassen, Schülerbeiträge und Ausgaben dauerhaft gelöscht.</p>
-            <label for="kontoLoeschBestaetigung">Tippe LÖSCHEN zur Bestätigung</label>
-            <input type="text" id="kontoLoeschBestaetigung" autocomplete="off">
-            <button type="button" id="kontoLoeschenButton" class="konto-loeschen-btn" disabled>Konto und Daten löschen</button>
-            <p id="kontoLoeschenMeldung" class="auth-meldung" role="status" aria-live="polite"></p>
-        </details>
-        <ul id="kassenListe" class="kassen-liste"></ul>
+      </div>
+      <div class="panel">
+        <h3>Gewinn pro Monat</h3>
+        <div id="monthly-stats"></div>
+      </div>
+      <div class="panel"><div class="panel-header"><div><h3>Weitere Auswertungen</h3><p>Ergebnisse nach Marke und Verkaufsplattform</p></div><select id="stats-period"><option value="all">Gesamter Zeitraum</option><option value="year">Dieses Jahr</option><option value="month">Dieser Monat</option><option value="90">Letzte 90 Tage</option></select></div><div class="analytics-grid"><div><h4>Gewinn nach Marke</h4><div id="brand-stats"></div></div><div><h4>Gewinn nach Plattform</h4><div id="platform-stats"></div></div></div><div class="analytics-grid"><div><h4>Top-Artikel</h4><div id="best-item-stats"></div></div><div><h4>Verkaufsdauer</h4><div id="duration-stats"></div></div></div></div>
+    </section>
 
-        <section class="kasse-erstellen-box" aria-labelledby="kasseErstellenTitel">
-            <h2 id="kasseErstellenTitel">Klassenkasse anlegen</h2>
-            <p>Gib deiner Kasse einen Namen, zum Beispiel „Klasse 4a“ oder „Abschlussfahrt“.</p>
-            <form id="kasseErstellenForm">
-                <label for="kassenNameInput">Name der Klassenkasse</label>
-                <div class="kasse-erstellen-zeile">
-                    <input type="text" id="kassenNameInput" placeholder="z. B. Klasse 4a" maxlength="60" required>
-                    <button type="submit" id="kasseErstellenButton">Kasse anlegen</button>
-                </div>
-                <p id="kasseErstellenMeldung" class="formular-meldung" role="status" aria-live="polite"></p>
-            </form>
-        </section>
+    <section id="support" class="page">
+      <div class="section-intro"><div><h2>Support</h2><p>Melde Fehler oder sende uns deine Verbesserungsvorschläge.</p></div><button class="ghost" id="refresh-support" type="button">↻ Aktualisieren</button></div>
+      <div class="panel form-panel">
+        <h3>Neue Support-Anfrage</h3>
+        <form id="support-form">
+          <div class="form-grid">
+            <label>Kategorie<select id="support-category"><option value="Fehler">Fehler melden</option><option value="Verbesserung">Verbesserung vorschlagen</option><option value="Frage">Frage stellen</option><option value="Sonstiges">Sonstiges</option></select></label>
+            <label>Betreff<input id="support-subject" required maxlength="120" placeholder="Worum geht es?" /></label>
+            <label class="full">Beschreibung<textarea id="support-message" required rows="5" maxlength="5000" placeholder="Beschreibe dein Anliegen möglichst genau …"></textarea></label>
+            <label class="full">Screenshot (optional)<input id="support-screenshot" type="file" accept="image/*"><small>Das Bild wird vor dem Senden verkleinert.</small></label>
+          </div>
+          <button class="primary" type="submit">Anfrage senden</button>
+          <p id="support-form-note" class="form-note">Deine Anfragen und Antworten werden in deinem Konto gespeichert.</p>
+        </form>
+      </div>
+      <div class="panel"><div class="panel-header"><div><h3>Meine Support-Anfragen</h3><p>Hier kannst du den Bearbeitungsstatus und Antworten sehen.</p></div></div><div id="support-tickets" class="support-ticket-list"><p>Noch keine Anfragen vorhanden.</p></div></div>
+      <div id="support-admin-panel" class="panel" hidden>
+        <div class="panel-header"><div><h3>🛡️ Support-Verwaltung</h3><p>Nur für den StockProfit-Ersteller sichtbar. Hier kannst du alle Anfragen beantworten.</p></div><button class="ghost" id="refresh-admin-support" type="button">↻ Aktualisieren</button></div>
+        <div id="admin-support-tickets" class="support-ticket-list"><p>Support-Anfragen werden geladen …</p></div>
+      </div>
+    </section>
 
-        <details class="support-box">
-            <summary>💬 Support & Feedback</summary>
-            <p>Schreibe eine Frage, einen Fehler oder einen Verbesserungsvorschlag. Bitte keine Passwörter oder Schülernamen eingeben.</p>
-            <form class="support-form">
-                <label>Art der Nachricht
-                    <select name="category" required>
-                        <option value="frage">Frage</option>
-                        <option value="bug">Fehler oder Bug</option>
-                        <option value="verbesserung">Verbesserungsvorschlag</option>
-                    </select>
-                </label>
-                <label>Deine Nachricht
-                    <textarea name="message" rows="4" minlength="5" maxlength="3000" required placeholder="Beschreibe kurz, wobei du Hilfe brauchst …"></textarea>
-                </label>
-                <button type="submit">Nachricht senden</button>
-                <p class="support-meldung formular-meldung" role="status" aria-live="polite"></p>
-            </form>
-            <section class="support-verlauf" aria-labelledby="supportVerlaufUebersichtTitel">
-                <div class="support-verlauf-kopf">
-                    <h3 id="supportVerlaufUebersichtTitel">Meine Nachrichten &amp; Antworten</h3>
-                    <button type="button" class="support-aktualisieren">Aktualisieren</button>
-                </div>
-                <div class="support-nachrichten" aria-live="polite"><p>Deine Support-Nachrichten werden geladen …</p></div>
-            </section>
-        </details>
-    </div>
+    <section id="settings" class="page">
+      <div class="section-intro"><div><h2>Einstellungen</h2><p>Sprache, Datensicherung und Erinnerungen verwalten.</p></div></div>
+      <div class="panel settings-panel">
+        <h3>Sprache</h3><p>Wähle die Sprache für die StockProfit-Oberfläche.</p>
+        <label class="settings-field">Anzeigesprache<select id="language-select"><option value="de">🇩🇪 Deutsch</option><option value="en">🇬🇧 English</option><option value="fr">🇫🇷 Français</option><option value="es">🇪🇸 Español</option><option value="tr">🇹🇷 Türkçe</option></select></label>
+      </div>
+      <div class="panel settings-panel">
+        <h3>Datensicherung & Export</h3><p>Erstelle eine vollständige Sicherung oder exportiere deine Tabellen für Excel.</p>
+        <div class="settings-actions"><button class="primary" id="export-backup" type="button">⬇ Backup herunterladen (JSON)</button><button class="ghost" id="export-csv" type="button">⬇ Tabellen als CSV exportieren</button></div>
+        <label class="settings-field">Backup wiederherstellen (wird mit deinen vorhandenen Daten zusammengeführt)<input id="import-backup" type="file" accept=".json,application/json"></label>
+        <small>Beim Import werden vorhandene Einträge nicht überschrieben. Doppelte IDs werden übersprungen.</small>
+      </div>
+      <div class="panel settings-panel">
+        <h3>Erinnerungen</h3><p>Lege fest, ab wann ein nicht verkaufter Artikel in deinen Erinnerungen auftaucht.</p>
+        <label class="settings-field">Erinnerung nach<select id="reminder-days"><option value="14">14 Tagen</option><option value="30" selected>30 Tagen</option><option value="60">60 Tagen</option><option value="90">90 Tagen</option></select></label>
+      </div>
+      <div class="panel settings-panel">
+        <h3>QR-Codes</h3><p>Lege fest, ob die QR-Code-Schaltflächen bei deinen Artikeln angezeigt werden sollen.</p>
+        <label class="settings-actions"><input type="checkbox" id="qr-enabled" checked> QR-Code-Funktion aktivieren</label>
+        <small>Wenn du die Funktion deaktivierst, werden die QR-Schaltflächen ausgeblendet. Deine Artikel und gespeicherten Daten bleiben unverändert.</small>
+      </div>
+      <div class="panel settings-panel">
+        <h3>Dashboard anpassen</h3><p>Wähle, welche Übersichtskarten angezeigt werden.</p>
+        <div class="settings-actions"><label><input type="checkbox" id="widget-forecast" checked> Gewinn-Prognose</label><label><input type="checkbox" id="widget-goal" checked> Monatsziel</label></div>
+      </div>
+      <div class="panel settings-panel danger-zone">
+        <h3>Konto</h3><p>Du kannst dein Konto und die damit verbundenen Cloud-Daten dauerhaft löschen.</p>
+        <button class="danger" id="delete-account-button" type="button">Konto dauerhaft löschen</button>
+        <small>Diese Aktion löscht dein Konto, deine gespeicherten Artikeldaten und deine Support-Anfragen. Sie kann nicht rückgängig gemacht werden.</small>
+      </div>
+      <div class="panel settings-panel">
+        <h3>Berichte & Rechtliches</h3><p>Speichere deine Auswertungen als PDF oder öffne die rechtlichen Informationen.</p>
+        <div class="settings-actions"><button class="primary" id="export-pdf" type="button">Als PDF drucken / speichern</button><button class="ghost" id="show-legal" type="button">Impressum & Datenschutz</button></div>
+      </div>
+      <div class="panel settings-panel">
+        <h3>App installieren</h3><p>Installiere StockProfit wie eine App auf Handy oder Laptop. Neue Versionen lädt die App selbst.</p>
+        <div class="settings-actions"><button class="primary" id="install-app" type="button" hidden>⬇ App installieren</button></div>
+        <small>iPhone/iPad: In Safari auf „Teilen“ tippen und „Zum Home-Bildschirm“ wählen. Android: Im Chrome-Menü „App installieren“ wählen. Laptop (Chrome/Edge): Symbol in der Adressleiste anklicken oder im Menü „App installieren“ wählen.</small>
+        <small>StockProfit Version 1.6.1</small>
+      </div>
+    </section>
 
-    <!-- HAUPT-APP (eine geöffnete Klassenkasse) -->
-    <div id="appBereich" class="versteckt">
-        <button onclick="zurueckZurUebersicht()" class="zurueck-btn">← Alle Kassen</button>
-        <h1 id="kassenTitel">Klassenkasse</h1>
-        <div class="bericht-aktionen">
-            <button type="button" id="berichtHerunterladenButton">Bericht herunterladen</button>
-            <button type="button" id="berichtDruckenButton">Bericht drucken</button>
-        </div>
+    <footer>StockProfit © 2026 · Dein Reselling im Überblick.</footer>
+  </main>
+</div>
+<div id="edit-modal" class="modal" hidden>
+  <div class="modal-card">
+    <h3 id="edit-title">Bearbeiten</h3>
+    <form id="edit-form">
+      <div id="edit-fields" class="form-grid"></div>
+      <div class="modal-actions">
+        <button type="button" class="ghost" id="edit-cancel">Abbrechen</button>
+        <button type="submit" class="primary">Speichern</button>
+      </div>
+    </form>
+  </div>
+</div>
+<div id="qr-modal" class="modal" hidden><div class="modal-card qr-card"><button class="modal-close" type="button" data-close-modal="qr-modal">✕</button><h3 id="qr-title">Artikel-QR-Code</h3><div id="qr-code"></div><p id="qr-description"></p><div class="modal-actions"><button class="ghost" id="qr-print" type="button">QR-Code drucken</button><button class="primary" type="button" data-close-modal="qr-modal">Schließen</button></div></div></div>
+<div id="item-detail-modal" class="modal" hidden><div class="modal-card"><button class="modal-close" type="button" data-close-modal="item-detail-modal">✕</button><div id="item-detail-content"></div></div></div>
+<div id="legal-modal" class="modal" hidden><div class="modal-card legal-card"><button class="modal-close" type="button" data-close-modal="legal-modal">✕</button><h3>Impressum & Datenschutz</h3>
+<p><strong>Impressum</strong></p><p><strong>Betreiber / Verantwortlicher:</strong> [Vollständiger Name des rechtlichen Betreibers ergänzen]</p><p><strong>Anschrift:</strong> [Vollständige ladungsfähige Anschrift ergänzen]</p><p><strong>E-Mail:</strong> [Kontakt-E-Mail ergänzen]</p>
+<p><strong>Datenschutzhinweise</strong></p><p><strong>Verantwortlicher:</strong> [Name und Kontaktdaten des Verantwortlichen ergänzen].</p>
+<p><strong>Welche Daten verarbeitet werden:</strong> Bei Registrierung werden E-Mail-Adresse und Authentifizierungsdaten verarbeitet. Bei angemeldeter Nutzung werden die von dir eingegebenen Artikel-, Einkaufs-, Verkaufs- und Ausgabendaten sowie Support-Anfragen und freiwillig hochgeladene Screenshots gespeichert. Im Gastmodus werden deine Daten lokal im Speicher deines Browsers abgelegt.</p>
+<p><strong>Zwecke:</strong> Bereitstellung der App, Anmeldung und Kontoverwaltung, Synchronisierung deiner Daten sowie Bearbeitung von Support-Anfragen.</p>
+<p><strong>Dienstleister / Hosting:</strong> Die App wird über GitHub Pages bereitgestellt. Anmeldung und Cloud-Datenspeicherung erfolgen über Supabase. Beim Laden der QR-Code-Bibliothek wird außerdem ein Skript von cdnjs.cloudflare.com eingebunden. Die konkreten Anbieterangaben, Serverstandorte, Vertragsgrundlagen und ggf. Drittlandübermittlungen müssen vom Betreiber geprüft und ergänzt werden.</p>
+<p><strong>Speicherdauer und Löschung:</strong> Cloud-Daten bleiben grundsätzlich gespeichert, bis du sie löschst oder dein Konto löschst. Gastdaten bleiben im Browser gespeichert, bis du sie entfernst oder die Browserdaten löschst. Die Funktion „Konto dauerhaft löschen“ entfernt nach erfolgreicher Einrichtung auch die zugehörigen Cloud-Daten und Support-Anfragen.</p>
+<p><strong>Deine Rechte:</strong> Je nach anwendbarem Datenschutzrecht hast du insbesondere Rechte auf Auskunft, Berichtigung, Löschung, Einschränkung der Verarbeitung und Datenübertragbarkeit sowie ein Beschwerderecht bei einer Datenschutzaufsichtsbehörde. Anfragen bitte an die oben einzutragende Kontaktadresse richten.</p>
+<p><strong>Cookies / lokaler Speicher:</strong> StockProfit verwendet den lokalen Browserspeicher für Gastdaten, Einstellungen und einen lokalen Zwischenspeicher angemeldeter Kontodaten. Supabase verwendet erforderliche Authentifizierungsmechanismen für die Anmeldung.</p>
+<p><em>Wichtiger Hinweis: Diese Texte sind ein ausfüllbarer Entwurf und noch keine fertige rechtliche Prüfung. Vor einer öffentlichen Bereitstellung müssen Betreiber, Anschrift, Kontakt, konkrete Supabase-Region, Rechtsgrundlagen, Auftragsverarbeitung und alle tatsächlichen Datenflüsse geprüft und ergänzt werden.</em></p></div></div>
+<div id="update-banner" class="update-banner" hidden>
+  <span>Neue Version verfügbar.</span>
+  <button id="update-reload" class="primary" type="button">Jetzt aktualisieren</button>
+</div>
 
-        <div class="kassenstand">
-            <div>Eingenommen: <span id="summeEinnahmen">0</span> €</div>
-            <div>Ausgegeben: <span id="summeAusgaben">0</span> €</div>
-            <div class="stand">Kassenstand: <span id="kassenstand">0</span> €</div>
-        </div>
+<div id="toast" class="toast"></div>
 
-        <h2>Schülerbeiträge</h2>
-        <div class="beitrags-uebersicht" aria-live="polite">
-            <div><span>Beiträge gesamt</span><strong><span id="beitraegeGesamt">0,00</span> €</strong></div>
-            <div><span>Bezahlt</span><strong class="beitrag-bezahlt"><span id="beitraegeBezahlt">0,00</span> €</strong></div>
-            <div><span>Noch offen</span><strong class="beitrag-offen"><span id="beitraegeOffen">0,00</span> €</strong></div>
-        </div>
-        <div class="eintrag-form">
-            <input type="text" id="nameInput" placeholder="Name des Schülers">
-            <div class="betrag-wrapper">
-                <span>€</span>
-                <input type="number" id="betragInput" placeholder="0">
-            </div>
-            <button onclick="schuelerHinzufuegen()">Hinzufügen</button>
-        </div>
-        <details class="mehrere-schueler-box">
-            <summary>Mehrere Schüler auf einmal hinzufügen</summary>
-            <p>Fotografiere oder wähle eine Liste aus. Die App liest den gesamten Text. Danach kannst du Namen herausfiltern und prüfen.</p>
-            <form id="mehrereSchuelerForm">
-                <input type="file" id="schuelerFotoInput" accept="image/*" capture="environment" multiple hidden>
-                <button type="button" id="schuelerFotoButton" class="foto-auslesen-btn">📷 Text aus Foto lesen</button>
-                <p class="foto-hinweis">Du kannst mehrere Seitenfotos auswählen. Das Foto wird nicht in der Klassenkasse gespeichert.</p>
-                <p id="fotoAuslesenMeldung" class="foto-meldung" role="status" aria-live="polite"></p>
-                <label for="erkannterTextInput">Vollständiger erkannter Text</label>
-                <textarea id="erkannterTextInput" rows="8" placeholder="Nach dem Foto erscheint hier der gesamte erkannte Text."></textarea>
-                <button type="button" id="namenTextFilternButton" class="text-filtern-btn">Namen aus dem Text herausfiltern</button>
-                <p id="namenTextFilterMeldung" class="text-filter-meldung" role="status" aria-live="polite"></p>
-                <label for="mehrereNamenInput">Erkannte Namen (bitte prüfen)</label>
-                <textarea id="mehrereNamenInput" rows="5" placeholder="Die erkannten Namen erscheinen hier. Du kannst sie auch ändern." required></textarea>
-                <label for="mehrereBetragInput">Beitrag pro Schüler</label>
-                <div class="betrag-wrapper">
-                    <span>€</span>
-                    <input type="number" id="mehrereBetragInput" min="0" step="0.01" placeholder="z. B. 10,00" required>
-                </div>
-                <button type="submit" id="mehrereSchuelerButton">Alle hinzufügen</button>
-                <p id="mehrereSchuelerMeldung" class="formular-meldung" role="status" aria-live="polite"></p>
-            </form>
-            <section class="support-verlauf" aria-labelledby="supportVerlaufKasseTitel">
-                <div class="support-verlauf-kopf">
-                    <h3 id="supportVerlaufKasseTitel">Meine Nachrichten &amp; Antworten</h3>
-                    <button type="button" class="support-aktualisieren">Aktualisieren</button>
-                </div>
-                <div class="support-nachrichten" aria-live="polite"><p>Deine Support-Nachrichten werden geladen …</p></div>
-            </section>
-        </details>
-        <div class="schueler-filter" role="group" aria-label="Schülerbeiträge filtern">
-            <button type="button" class="filter-knopf aktiv" data-filter="alle" aria-pressed="true">Alle</button>
-            <button type="button" class="filter-knopf" data-filter="offen" aria-pressed="false">Noch offen</button>
-            <button type="button" class="filter-knopf" data-filter="bezahlt" aria-pressed="false">Bezahlt</button>
-            <span id="schuelerFilterAnzahl" class="filter-anzahl" aria-live="polite"></span>
-        </div>
-        <label class="schueler-suche-label" for="schuelerSuche">Schüler suchen</label>
-        <input type="search" id="schuelerSuche" class="schueler-suche" placeholder="Name eingeben…" autocomplete="off">
-        <ul id="schuelerListe"></ul>
-        <p id="schuelerKeineTreffer" class="keine-treffer versteckt" role="status">Keine passenden Schüler gefunden.</p>
-
-        <h2>Ausgaben</h2>
-        <div class="eintrag-form">
-            <input type="text" id="zweckInput" placeholder="Wofür?">
-            <div class="betrag-wrapper">
-                <span>€</span>
-                <input type="number" id="ausgabeBetragInput" min="0" step="0.01" placeholder="0">
-            </div>
-            <label for="ausgabeZahlungsartInput">Bezahlt mit</label>
-            <select id="ausgabeZahlungsartInput">
-                <option value="PayPal">PayPal</option>
-                <option value="Überweisung">Überweisung</option>
-                <option value="Bar">Bar</option>
-            </select>
-            <label for="ausgabeDatumInput">Datum der Zahlung</label>
-            <input type="date" id="ausgabeDatumInput">
-            <button onclick="ausgabeHinzufuegen()">Hinzufügen</button>
-        </div>
-        <ul id="ausgabenListe"></ul>
-
-        <details class="support-box">
-            <summary>💬 Support & Feedback</summary>
-            <p>Schreibe eine Frage, einen Fehler oder einen Verbesserungsvorschlag. Bitte keine Passwörter oder Schülernamen eingeben.</p>
-            <form class="support-form">
-                <label>Art der Nachricht
-                    <select name="category" required>
-                        <option value="frage">Frage</option>
-                        <option value="bug">Fehler oder Bug</option>
-                        <option value="verbesserung">Verbesserungsvorschlag</option>
-                    </select>
-                </label>
-                <label>Deine Nachricht
-                    <textarea name="message" rows="4" minlength="5" maxlength="3000" required placeholder="Beschreibe kurz, wobei du Hilfe brauchst …"></textarea>
-                </label>
-                <button type="submit">Nachricht senden</button>
-                <p class="support-meldung formular-meldung" role="status" aria-live="polite"></p>
-            </form>
-        </details>
-    </div>
-    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-    <script src="script.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script src="./script.js"></script>
 </body>
 </html>

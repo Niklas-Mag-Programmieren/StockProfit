@@ -1,1971 +1,2139 @@
-// ---------- SUPABASE VERBINDUNG ----------
+// ============================================
+// STOCKPROFIT – RESELLING MANAGER
+// ============================================
 
-const SUPABASE_URL = "https://dzjcfmzbeqogjbmoedvq.supabase.co";
-const SUPABASE_KEY = "sb_publishable_s0dSPNI6KYYKv1nIgy0YFw_Fz8Gzqhy";
+// Supabase-Verbindung (öffentlicher Publishable Key)
+const SUPABASE_URL = "https://yhdtkxwilugoawlpiisq.supabase.co";
+// Öffentliche Benutzer-ID des App-Erstellers; die echte Zugriffssperre liegt zusätzlich in Supabase RLS.
+const STOCKPROFIT_ADMIN_UID = "3f18fcd9-c161-466d-aa7b-4d8efecc1b27";
+const SUPABASE_ANON_KEY = "sb_publishable_LwMTBa4haDxsq5ZD9Zd5nw_p3lO5V76";
+const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
-const supabaseClient = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+// Alte, nicht nutzerbezogene Schlüssel: werden nur noch einmalig beim
+// ersten Login übernommen und danach gelöscht.
+const LEGACY_KEYS = ["stockprofit_data_v1", "flipledger_data_v1"];
+// Lokaler Zwischenspeicher, pro Konto getrennt.
+const CACHE_PREFIX = "stockprofit_cache_v2_";
+const GUEST_DATA_KEY = "stockprofit_guest_data_v1";
+const GUEST_COUNT_KEY = "stockprofit_guest_created_count_v1";
+const GUEST_LIMIT = 5;
+let isGuest = false;
 
-// Wurde die Seite über den Link aus der "Passwort vergessen"-Mail geöffnet?
-let passwortWiederherstellung = /[#&?]type=recovery/.test(location.hash + location.search);
+function qrEnabled() {
+  const key = `stockprofit_qr_enabled_${currentUser?.id || "guest"}`;
+  return localStorage.getItem(key) !== "0";
+}
+function setQREnabled(enabled) {
+  const key = `stockprofit_qr_enabled_${currentUser?.id || "guest"}`;
+  localStorage.setItem(key, enabled ? "1" : "0");
+  document.querySelectorAll('[data-action="qr"]').forEach(button => button.hidden = !enabled);
+}
 
-supabaseClient.auth.onAuthStateChange(function (ereignis) {
-    if (ereignis === "PASSWORD_RECOVERY") {
-        passwortWiederherstellung = true;
-        neuesPasswortFormularZeigen();
+function emptyData() {
+  return { items: [], sales: [], expenses: [] };
+}
+
+function normalizeData(raw) {
+  return {
+    items: Array.isArray(raw?.items) ? raw.items : [],
+    sales: Array.isArray(raw?.sales) ? raw.sales : [],
+    expenses: Array.isArray(raw?.expenses) ? raw.expenses : []
+  };
+}
+
+function readJSON(key) {
+  try {
+    return JSON.parse(localStorage.getItem(key));
+  } catch {
+    return null;
+  }
+}
+
+function cacheKey(userId) {
+  return CACHE_PREFIX + userId;
+}
+
+function readLegacyData() {
+  for (const key of LEGACY_KEYS) {
+    const value = readJSON(key);
+    if (value) return normalizeData(value);
+  }
+  return null;
+}
+
+function clearLegacyData() {
+  LEGACY_KEYS.forEach(key => localStorage.removeItem(key));
+}
+
+let data = emptyData();
+let currentUser = null;
+let cloudReady = false;      // true, wenn Cloud-Daten erfolgreich geladen wurden
+let loadedUserId = null;     // Konto, dessen Daten aktuell geladen sind
+let loadPromise = null;      // verhindert paralleles Mehrfach-Laden
+let saveQueue = Promise.resolve();
+let passwordRecoveryActive = false;
+
+function writeCache() {
+  if (!currentUser) return;
+  try {
+    localStorage.setItem(cacheKey(currentUser.id), JSON.stringify(data));
+  } catch (error) {
+    console.warn("Lokaler Zwischenspeicher nicht verfügbar:", error);
+  }
+}
+
+// Speichert lokal, aktualisiert sofort die Anzeige und schreibt danach in die Cloud.
+function save() {
+  if (isGuest) {
+    try { localStorage.setItem(GUEST_DATA_KEY, JSON.stringify(data)); }
+    catch (error) { notify("Der lokale Speicher ist voll. Bitte exportiere ein Backup."); }
+    renderAll();
+    updateGuestCounter();
+    return Promise.resolve();
+  }
+  writeCache();
+  renderAll();
+
+  if (!currentUser) return Promise.resolve();
+
+  if (!cloudReady) {
+    notify("Cloud nicht verfügbar – nur lokal gespeichert.");
+    return Promise.resolve();
+  }
+
+  const userId = currentUser.id;
+  const snapshot = JSON.parse(JSON.stringify(data));
+
+  // Speichervorgänge nacheinander ausführen, damit sie sich nicht überholen.
+  saveQueue = saveQueue.then(async () => {
+    const { error } = await supabaseClient
+      .from("user_data")
+      .upsert({
+        user_id: userId,
+        data: snapshot,
+        updated_at: new Date().toISOString()
+      });
+
+    if (error) {
+      console.error("Cloud-Speicherung fehlgeschlagen:", error);
+      notify("Lokal gespeichert – Cloud-Speicherung fehlgeschlagen.");
     }
+  });
+
+  return saveQueue;
+}
+
+function mergeDatasets(primary, secondary) {
+  const merge = (a, b) => {
+    const seen = new Set((a || []).map(x => x?.id).filter(Boolean));
+    return [...(a || []), ...(b || []).filter(x => x && x.id && !seen.has(x.id))];
+  };
+  return { items: merge(primary?.items, secondary?.items), sales: merge(primary?.sales, secondary?.sales), expenses: merge(primary?.expenses, secondary?.expenses) };
+}
+
+async function loadUserData(user) {
+  currentUser = user;
+  isGuest = false;
+  cloudReady = false;
+
+  const { data: row, error } = await supabaseClient
+    .from("user_data")
+    .select("data")
+    .eq("user_id", user.id)
+    .maybeSingle();
+
+  if (error) {
+    console.error("Daten konnten nicht geladen werden:", error);
+    // Nur der eigene Zwischenspeicher dieses Kontos, niemals Daten anderer Nutzer.
+    data = normalizeData(readJSON(cacheKey(user.id)));
+    notify("Cloud nicht erreichbar – Änderungen werden vorerst nur lokal gespeichert.");
+    renderAll();
+    return false;
+  }
+
+  const guestData = normalizeData(readJSON(GUEST_DATA_KEY) || emptyData());
+  if (row && row.data) {
+    data = mergeDatasets(normalizeData(row.data), guestData);
+    cloudReady = true;
+    if (guestData.items.length || guestData.sales.length || guestData.expenses.length) {
+      const { error: mergeError } = await supabaseClient.from("user_data").upsert({ user_id: user.id, data, updated_at: new Date().toISOString() });
+      if (mergeError) { console.error("Gastdaten konnten nicht übernommen werden:", mergeError); notify("Deine Gastdaten bleiben vorerst auf diesem Gerät. Bitte später erneut anmelden."); cloudReady = false; }
+      else { localStorage.removeItem(GUEST_DATA_KEY); localStorage.removeItem(GUEST_COUNT_KEY); }
+    }
+  } else {
+    // Erster Login: vorhandene lokale Altdaten einmalig übernehmen
+    data = mergeDatasets(readLegacyData() || emptyData(), guestData);
+
+    const { error: insertError } = await supabaseClient
+      .from("user_data")
+      .upsert({
+        user_id: user.id,
+        data,
+        updated_at: new Date().toISOString()
+      });
+
+    if (insertError) {
+      console.error("Erste Cloud-Speicherung fehlgeschlagen:", insertError);
+      notify("Cloud-Daten konnten nicht angelegt werden.");
+    } else {
+      cloudReady = true;
+      clearLegacyData(); // damit sie nie in ein anderes Konto gelangen
+      localStorage.removeItem(GUEST_DATA_KEY);
+      localStorage.removeItem(GUEST_COUNT_KEY);
+    }
+  }
+
+  if (cloudReady) loadedUserId = user.id;
+
+  writeCache();
+  renderAll();
+  return cloudReady;
+}
+
+function showAuthMessage(message, isError = false) {
+  const el = document.getElementById("auth-message");
+  if (!el) return;
+  el.textContent = message;
+  el.className = isError ? "auth-message error" : "auth-message";
+}
+
+function showAuthMode(mode) {
+  const choice = document.getElementById("auth-choice");
+  if (choice) choice.hidden = mode !== "choice";
+  document.getElementById("auth-login").hidden = mode !== "login";
+  document.getElementById("auth-signup").hidden = mode !== "signup";
+  document.getElementById("auth-reset").hidden = mode !== "reset";
+  document.getElementById("auth-update-password").hidden = mode !== "update-password";
+  showAuthMessage("");
+
+  const titles = {
+    choice: "Willkommen bei StockProfit",
+    login: "Willkommen zurück",
+    signup: "Konto erstellen",
+    reset: "Passwort zurücksetzen",
+    "update-password": "Neues Passwort festlegen"
+  };
+  document.getElementById("auth-title").textContent = titles[mode];
+}
+
+function updateGuestCounter() {
+  const counter = document.getElementById("guest-listing-counter");
+  if (!counter) return;
+  const used = Math.min(GUEST_LIMIT, Number(localStorage.getItem(GUEST_COUNT_KEY) || data.items.length));
+  counter.textContent = `Gast · ${Math.max(0, GUEST_LIMIT - used)} Listings frei`;
+  counter.hidden = !isGuest;
+}
+
+function startGuestMode() {
+  isGuest = true;
+  currentUser = null;
+  cloudReady = false;
+  loadedUserId = null;
+  data = normalizeData(readJSON(GUEST_DATA_KEY) || emptyData());
+  if (localStorage.getItem(GUEST_COUNT_KEY) === null) localStorage.setItem(GUEST_COUNT_KEY, String(data.items.length));
+  localStorage.setItem("stockprofit_guest_active", "1");
+  document.getElementById("auth-screen").hidden = true;
+  document.querySelector(".app").hidden = false;
+  updateAccountUI(null);
+  document.getElementById("auth-user-email").textContent = "Gastmodus";
+  document.getElementById("logout-button").textContent = "Anmelden";
+  updateGuestCounter();
+  renderAll();
+  const target = new URLSearchParams(location.search).get("item");
+  if (target) setTimeout(() => openItemDetail(target), 250);
+}
+
+function updateAccountUI(user) {
+  const email = user?.email || "";
+  document.getElementById("auth-user-email").textContent = email;
+  document.getElementById("avatar").textContent =
+    email ? email.charAt(0).toUpperCase() : (isGuest ? "G" : "?");
+  const counter = document.getElementById("guest-listing-counter");
+  if (counter) counter.hidden = !isGuest;
+  const supportNav = document.getElementById("support-nav");
+  if (supportNav) supportNav.hidden = isGuest;
+  const deleteAccountButton = document.getElementById("delete-account-button");
+  if (deleteAccountButton) deleteAccountButton.hidden = !user;
+}
+
+// Alles zurücksetzen, sobald niemand angemeldet ist.
+function resetSession() {
+  currentUser = null;
+  isGuest = false;
+  cloudReady = false;
+  loadedUserId = null;
+  data = emptyData();
+
+  updateAccountUI(null);
+  document.getElementById("login-password").value = "";
+  showPage("dashboard");
+}
+
+async function handleAuthSession(session) {
+  const authScreen = document.getElementById("auth-screen");
+  const app = document.querySelector(".app");
+
+  if (!session) {
+    if (passwordRecoveryActive) { document.querySelector(".app").hidden = true; document.getElementById("auth-screen").hidden = false; showAuthMode("update-password"); return; }
+    resetSession();
+    if (localStorage.getItem("stockprofit_guest_active") === "1") { startGuestMode(); return; }
+    app.hidden = true;
+    authScreen.hidden = false;
+    showAuthMode("choice");
+    return;
+  }
+
+  // Nur laden, wenn für dieses Konto noch keine Daten geladen sind.
+  // Token-Refresh oder Tab-Wechsel lösen dadurch kein erneutes Laden aus.
+  if (loadedUserId !== session.user.id) {
+    if (!loadPromise) {
+      loadPromise = loadUserData(session.user).finally(() => {
+        loadPromise = null;
+      });
+    }
+    await loadPromise;
+  }
+
+  localStorage.removeItem("stockprofit_guest_active");
+  updateAccountUI(session.user);
+  document.getElementById("logout-button").textContent = "Abmelden";
+  authScreen.hidden = true;
+  app.hidden = false;
+  const target = new URLSearchParams(location.search).get("item");
+  if (target) setTimeout(() => openItemDetail(target), 250);
+}
+
+async function initAuthentication() {
+  document.getElementById("choose-login")?.addEventListener("click", () => showAuthMode("login"));
+  document.getElementById("choose-guest")?.addEventListener("click", startGuestMode);
+  document.getElementById("auth-login").addEventListener("submit", async event => {
+    event.preventDefault();
+    const email = document.getElementById("login-email").value.trim();
+    const password = document.getElementById("login-password").value;
+    const button = event.submitter;
+    if (button) button.disabled = true;
+
+    const { error } = await supabaseClient.auth.signInWithPassword({ email, password });
+    if (error) showAuthMessage(error.message, true);
+    if (button) button.disabled = false;
+  });
+
+  document.getElementById("auth-signup").addEventListener("submit", async event => {
+    event.preventDefault();
+    const email = document.getElementById("signup-email").value.trim();
+    const password = document.getElementById("signup-password").value;
+    if (password.length < 8) {
+      showAuthMessage("Dein Passwort muss mindestens 8 Zeichen haben.", true);
+      return;
+    }
+
+    const { data: result, error } = await supabaseClient.auth.signUp({
+      email,
+      password,
+      options: { emailRedirectTo: window.location.origin + window.location.pathname }
+    });
+
+    if (error) {
+      showAuthMessage(error.message, true);
+    } else if (result.session) {
+      showAuthMessage("Konto erstellt! Du wirst angemeldet.");
+    } else {
+      showAuthMessage("Konto erstellt! Bitte bestätige deine E-Mail-Adresse über den Link in deinem Postfach.");
+    }
+  });
+
+  document.getElementById("auth-reset").addEventListener("submit", async event => {
+    event.preventDefault();
+    const email = document.getElementById("reset-email").value.trim();
+    const resetUrl = new URL(window.location.href);
+    resetUrl.search = "?auth=recovery";
+    resetUrl.hash = "";
+    const button = event.submitter;
+    if (button) button.disabled = true;
+    const { error } = await supabaseClient.auth.resetPasswordForEmail(email, {
+      redirectTo: resetUrl.toString()
+    });
+    showAuthMessage(
+      error ? (error.message.includes("rate limit") ? "Zu viele Reset-E-Mails angefordert. Bitte warte etwas und versuche es später erneut." : error.message) : "Wenn ein Konto zu dieser E-Mail existiert, erhältst du eine Nachricht zum Zurücksetzen. Öffne den neuesten Link möglichst direkt nach Erhalt.",
+      !!error
+    );
+    if (button) button.disabled = false;
+  });
+
+  document.getElementById("show-signup").addEventListener("click", () => showAuthMode("signup"));
+  document.getElementById("show-login-from-signup").addEventListener("click", () => showAuthMode("login"));
+  document.getElementById("show-reset").addEventListener("click", () => showAuthMode("reset"));
+  document.getElementById("show-login-from-reset").addEventListener("click", () => showAuthMode("login"));
+
+  document.getElementById("auth-update-password").addEventListener("submit", async event => {
+    event.preventDefault();
+    const password = document.getElementById("new-password").value;
+    const confirmation = document.getElementById("confirm-new-password").value;
+    if (password.length < 8) return showAuthMessage("Das Passwort muss mindestens 8 Zeichen haben.", true);
+    if (password !== confirmation) return showAuthMessage("Die Passwörter stimmen nicht überein.", true);
+    const { error } = await supabaseClient.auth.updateUser({ password });
+    if (error) {
+      const message = /session/i.test(error.message || "") ? "Die Passwort-Reset-Sitzung ist abgelaufen. Fordere bitte einen neuen Link an und öffne ihn direkt nach Erhalt." : error.message;
+      return showAuthMessage(message, true);
+    }
+    showAuthMessage("Passwort erfolgreich geändert. Du kannst dich jetzt anmelden.");
+    passwordRecoveryActive = false;
+    history.replaceState(null, "", window.location.pathname);
+    await supabaseClient.auth.signOut();
+    showAuthMode("login");
+  });
+
+  document.getElementById("logout-button").addEventListener("click", async () => {
+    if (isGuest) {
+      localStorage.removeItem("stockprofit_guest_active");
+      document.querySelector(".app").hidden = true;
+      document.getElementById("auth-screen").hidden = false;
+      showAuthMode("choice");
+      return;
+    }
+    const { error } = await supabaseClient.auth.signOut();
+    if (error) notify("Abmelden fehlgeschlagen.");
+  });
+
+  // Wichtig: im Callback keine Supabase-Aufrufe direkt abwarten (Deadlock-Gefahr),
+  // deshalb per setTimeout entkoppelt.
+  supabaseClient.auth.onAuthStateChange((event, session) => {
+    if (event === "PASSWORD_RECOVERY") {
+      passwordRecoveryActive = true;
+      const authScreen = document.getElementById("auth-screen");
+      document.querySelector(".app").hidden = true;
+      authScreen.hidden = false;
+      showAuthMode("update-password");
+      return;
+    }
+    setTimeout(() => handleAuthSession(session), 0);
+  });
+
+  const { data: sessionData } = await supabaseClient.auth.getSession();
+  // Recovery-Hinweis aus der URL auch dann erkennen, wenn der Auth-Callback
+  // bereits vor Registrierung des Listeners verarbeitet wurde.
+  const recoveryParams = new URLSearchParams(window.location.search);
+  const recoveryUrl = recoveryParams.get("auth") === "recovery" ||
+    /(?:^|[&#])type=recovery(?:&|$)/i.test(window.location.hash) ||
+    recoveryParams.get("type") === "recovery";
+  if (recoveryUrl && sessionData.session) {
+    passwordRecoveryActive = true;
+    document.querySelector(".app").hidden = true;
+    document.getElementById("auth-screen").hidden = false;
+    showAuthMode("update-password");
+  } else if (recoveryUrl && !sessionData.session) {
+    document.querySelector(".app").hidden = true;
+    document.getElementById("auth-screen").hidden = false;
+    showAuthMode("reset");
+    showAuthMessage("Der Passwort-Link ist abgelaufen oder konnte nicht bestätigt werden. Fordere bitte einen neuen Link an.", true);
+  } else if (!passwordRecoveryActive) {
+    await handleAuthSession(sessionData.session);
+  }
+}
+
+function money(value) {
+  return Number(value || 0).toLocaleString("de-DE", {
+    style: "currency",
+    currency: "EUR"
+  });
+}
+
+function today() {
+  const d = new Date();
+  return [
+    d.getFullYear(),
+    String(d.getMonth() + 1).padStart(2, "0"),
+    String(d.getDate()).padStart(2, "0")
+  ].join("-");
+}
+
+function escapeHTML(value) {
+  return String(value ?? "").replace(/[&<>"']/g, char => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#039;"
+  })[char]);
+}
+
+function notify(message) {
+  const toast = document.getElementById("toast");
+  toast.textContent = message;
+  toast.classList.add("show");
+
+  clearTimeout(notify.timer);
+  notify.timer = setTimeout(() => {
+    toast.classList.remove("show");
+  }, 2600);
+}
+
+function getItem(id) {
+  return data.items.find(item => item.id === id);
+}
+
+function formatDate(date) {
+  if (!date) return "–";
+  const locale = ({ de: "de-DE", en: "en-GB", fr: "fr-FR", es: "es-ES", tr: "tr-TR" })[selectedLanguage?.() || "de"] || "de-DE";
+  return new Date(date + "T12:00:00").toLocaleDateString(locale);
+}
+
+// Gewinn eines einzelnen Verkaufs
+function saleSharePercent(sale, item) {
+  if (itemType(item) !== "personal") return 100;
+  const value = Number(sale?.mySharePercent ?? 100);
+  return Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : 100;
+}
+
+function profit(sale, item) {
+  const netProceeds = Number(sale.price || 0)
+    - Number(sale.fees || 0)
+    - Number(sale.shipping || 0);
+  const myShare = netProceeds * saleSharePercent(sale, item) / 100;
+  return myShare - Number(item?.cost || 0);
+}
+
+// ============================================
+// Gesamtergebnis: Einnahmen minus alle Einkäufe, Gebühren, Versand und Ausgaben.
+// Mit monthKey (z. B. "2026-12") wird nur dieser Monat berechnet.
+function totalResult(monthKey = null) {
+  const inMonth = date => !monthKey || String(date || "").startsWith(monthKey);
+
+  const income = data.sales
+    .filter(s => inMonth(s.date))
+    .reduce((sum, sale) => {
+      const item = getItem(sale.itemId);
+      const netProceeds = Number(sale.price || 0)
+        - Number(sale.fees || 0)
+        - Number(sale.shipping || 0);
+      return sum + netProceeds * saleSharePercent(sale, item) / 100;
+    }, 0);
+
+  const purchases = data.items
+    .filter(i => inMonth(i.date))
+    .reduce((sum, i) => sum + Number(i.cost || 0), 0);
+
+  const expenses = data.expenses
+    .filter(e => inMonth(e.date))
+    .reduce((sum, e) => sum + Number(e.amount || 0), 0);
+
+  return income - purchases - expenses;
+}
+// BILDER
+// ============================================
+
+// Verkleinert ein Foto und gibt es als kleinen Text (Data-URL) zurück
+function compressImage(file, maxSize = 320, quality = 0.75) {
+  return new Promise((resolve, reject) => {
+    if (!file || !file.type.startsWith("image/")) {
+      return reject(new Error("Keine Bilddatei"));
+    }
+
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("Datei nicht lesbar"));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error("Bild nicht ladbar"));
+      img.onload = () => {
+        const scale = Math.min(1, maxSize / Math.max(img.width, img.height));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(img.width * scale));
+        canvas.height = Math.max(1, Math.round(img.height * scale));
+
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+        resolve(canvas.toDataURL("image/jpeg", quality));
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function thumb(item) {
+  return item && item.image
+    ? `<img class="thumb" src="${escapeHTML(item.image)}" alt="">`
+    : `<span class="thumb placeholder">▣</span>`;
+}
+
+function itemCell(item, subtitle = "") {
+  return `
+    <div class="item-cell">
+      ${thumb(item)}
+      <div>
+        ${escapeHTML(item?.name || "Unbekannt")}
+        ${subtitle ? `<small>${escapeHTML(subtitle)}</small>` : ""}
+      </div>
+    </div>
+  `;
+}
+
+function actionButtons(type, id) {
+  const safeId = escapeHTML(id);
+  return `
+    <td class="actions">
+      <button class="row-btn" data-action="edit" data-type="${type}" data-id="${safeId}">Bearbeiten</button>
+      ${type === "item" ? `<button class="row-btn" data-action="qr" data-id="${safeId}" ${qrEnabled() ? "" : "hidden"}>QR</button><button class="row-btn" data-action="duplicate" data-id="${safeId}">Duplizieren</button>` : ""}
+      <button class="row-btn danger" data-action="delete" data-type="${type}" data-id="${safeId}">Löschen</button>
+    </td>
+  `;
+}
+
+// ============================================
+// NAVIGATION
+// ============================================
+
+function showPage(page) {
+  if (page === "support" && isGuest) return notify("Support ist nur mit einem Konto verfügbar.");
+  document.querySelectorAll(".page").forEach(p => {
+    p.classList.remove("active");
+  });
+
+  document.querySelectorAll(".nav-item").forEach(button => {
+    button.classList.remove("active");
+  });
+
+  const target = document.getElementById(page);
+
+  if (!target) return;
+
+  target.classList.add("active");
+
+  const activeButton = document.querySelector(
+    `[data-page="${page}"]`
+  );
+
+  if (activeButton) activeButton.classList.add("active");
+
+  const titles = {
+    dashboard: "Dashboard",
+    inventory: "Lagerbestand",
+    purchases: "Einkäufe",
+    sales: "Verkäufe",
+    expenses: "Ausgaben",
+    statistics: "Statistiken",
+    support: "Support",
+    settings: "Einstellungen"
+  };
+
+  document.getElementById("page-title").textContent =
+    titles[page] || "StockProfit";
+
+  renderAll();
+  if (page === "support") loadSupportTickets();
+}
+
+document.querySelectorAll(".nav-item").forEach(button => {
+  button.addEventListener("click", () => {
+    showPage(button.dataset.page);
+  });
 });
 
-let aktuelleUserId = null;
-let aktuelleKasseId = null;
-let aktuellerSchuelerFilter = "alle";
+// ============================================
+// DATUMSFELDER
+// ============================================
 
-// ---------- GASTMODUS (Daten nur auf diesem Gerät) ----------
+["purchase-date", "sale-date", "expense-date"].forEach(id => {
+  document.getElementById(id).value = today();
+});
 
-const GAST_SCHLUESSEL = "klassenkasse_gastmodus";
-const LOKAL_SCHLUESSEL = "klassenkasse_lokale_daten_v1";
-const LOKALE_USER_ID = "lokal";
+// ============================================
+// EINKÄUFE
+// ============================================
 
-let gastModus = false;
-try {
-    gastModus = localStorage.getItem(GAST_SCHLUESSEL) === "1";
-} catch (fehler) {
-    gastModus = false;
-}
-
-function datenbank() {
-    return gastModus ? lokaleDatenbank : supabaseClient;
-}
-
-function lokaleDatenLesen() {
-    const leer = { kassen: [], schueler: [], ausgaben: [] };
-    try {
-        const daten = JSON.parse(localStorage.getItem(LOKAL_SCHLUESSEL));
-        if (daten && Array.isArray(daten.kassen) && Array.isArray(daten.schueler) && Array.isArray(daten.ausgaben)) {
-            return daten;
-        }
-    } catch (fehler) {
-        console.error("Lokale Daten konnten nicht gelesen werden:", fehler);
-    }
-    return leer;
-}
-
-function lokaleDatenSchreiben(daten) {
-    localStorage.setItem(LOKAL_SCHLUESSEL, JSON.stringify(daten));
-}
-
-function lokaleId() {
-    if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
-    return "lokal-" + Date.now() + "-" + Math.random().toString(16).slice(2);
-}
-
-// Nachbau der Supabase-Abfragen (select, insert, update, delete, eq, order, single, maybeSingle)
-function LokaleAbfrage(tabelle) {
-    this.tabelle = tabelle;
-    this.aktion = "select";
-    this.werte = null;
-    this.filter = [];
-    this.sortierung = null;
-    this.einzeln = null;
-    this.zeilenZurueck = false;
-}
-
-LokaleAbfrage.prototype.select = function () {
-    if (this.aktion === "insert" || this.aktion === "update") this.zeilenZurueck = true;
-    return this;
-};
-LokaleAbfrage.prototype.insert = function (werte) { this.aktion = "insert"; this.werte = werte; return this; };
-LokaleAbfrage.prototype.update = function (werte) { this.aktion = "update"; this.werte = werte; return this; };
-LokaleAbfrage.prototype.delete = function () { this.aktion = "delete"; return this; };
-LokaleAbfrage.prototype.eq = function (spalte, wert) { this.filter.push([spalte, wert]); return this; };
-LokaleAbfrage.prototype.order = function (spalte, optionen) {
-    this.sortierung = { spalte: spalte, aufsteigend: !(optionen && optionen.ascending === false) };
-    return this;
-};
-LokaleAbfrage.prototype.single = function () { this.einzeln = "single"; return this; };
-LokaleAbfrage.prototype.maybeSingle = function () { this.einzeln = "maybe"; return this; };
-LokaleAbfrage.prototype.then = function (erfolg, fehler) {
-    return Promise.resolve(this.ausfuehren()).then(erfolg, fehler);
+const ITEM_TYPE_LABELS = {
+  resale: "Weiterverkaufsware",
+  personal: "Eigener Kleiderschrank"
 };
 
-LokaleAbfrage.prototype.ausfuehren = function () {
-    const daten = lokaleDatenLesen();
-    const zeilen = daten[this.tabelle];
-    if (!zeilen) return { data: null, error: { message: "Unbekannte Tabelle: " + this.tabelle } };
+const LISTING_STAGES = [
+  ["eingelagert", "Eingelagert"],
+  ["wird_fotografiert", "Wird fotografiert"],
+  ["online", "Online gestellt"],
+  ["reserviert", "Reserviert"]
+];
 
-    const filter = this.filter;
-    function passt(zeile) {
-        return filter.every(function (f) { return String(zeile[f[0]]) === String(f[1]); });
-    }
-    function zahlenKorrigieren(objekt) {
-        if (objekt && "betrag" in objekt) objekt.betrag = Number(objekt.betrag);
-        return objekt;
-    }
-
-    let ergebnis = [];
-    try {
-        if (this.aktion === "insert") {
-            const liste = Array.isArray(this.werte) ? this.werte : [this.werte];
-            const jetzt = new Date().toISOString();
-            ergebnis = liste.map(function (wert) {
-                return zahlenKorrigieren(Object.assign({}, wert, {
-                    id: lokaleId(),
-                    user_id: LOKALE_USER_ID,
-                    created_at: jetzt
-                }));
-            });
-            ergebnis.forEach(function (zeile) { zeilen.push(zeile); });
-            lokaleDatenSchreiben(daten);
-        } else if (this.aktion === "update") {
-            const neueWerte = zahlenKorrigieren(Object.assign({}, this.werte));
-            zeilen.forEach(function (zeile) {
-                if (passt(zeile)) {
-                    Object.assign(zeile, neueWerte);
-                    ergebnis.push(zeile);
-                }
-            });
-            lokaleDatenSchreiben(daten);
-        } else if (this.aktion === "delete") {
-            const geloescht = zeilen.filter(passt);
-            daten[this.tabelle] = zeilen.filter(function (zeile) { return !passt(zeile); });
-            if (this.tabelle === "kassen") {
-                const ids = geloescht.map(function (k) { return k.id; });
-                daten.schueler = daten.schueler.filter(function (z) { return ids.indexOf(z.kasse_id) === -1; });
-                daten.ausgaben = daten.ausgaben.filter(function (z) { return ids.indexOf(z.kasse_id) === -1; });
-            }
-            lokaleDatenSchreiben(daten);
-            ergebnis = geloescht;
-        } else {
-            ergebnis = zeilen.filter(passt).map(function (zeile) { return Object.assign({}, zeile); });
-            if (this.sortierung) {
-                const spalte = this.sortierung.spalte;
-                const richtung = this.sortierung.aufsteigend ? 1 : -1;
-                ergebnis.sort(function (a, b) {
-                    if (a[spalte] === b[spalte]) return 0;
-                    return (a[spalte] > b[spalte] ? 1 : -1) * richtung;
-                });
-            }
-        }
-    } catch (fehler) {
-        console.error("Lokaler Speicher nicht verfügbar:", fehler);
-        return { data: null, error: { message: "Der lokale Speicher ist voll oder gesperrt." } };
-    }
-
-    const liefertDaten = this.aktion === "select" || this.zeilenZurueck;
-    if (!liefertDaten) return { data: null, error: null };
-    if (this.einzeln === "single") {
-        return ergebnis.length === 1
-            ? { data: ergebnis[0], error: null }
-            : { data: null, error: { message: "Eintrag nicht gefunden." } };
-    }
-    if (this.einzeln === "maybe") return { data: ergebnis[0] || null, error: null };
-    return { data: ergebnis, error: null };
-};
-
-const lokaleDatenbank = {
-    from: function (tabelle) { return new LokaleAbfrage(tabelle); }
-};
-
-function gastModusStarten() {
-    try {
-        localStorage.setItem(GAST_SCHLUESSEL, "1");
-    } catch (fehler) {
-        authMeldungSetzen("authFehler", "Dein Browser erlaubt kein lokales Speichern. Bitte melde dich mit einem Konto an.", true);
-        return;
-    }
-    gastModus = true;
-    document.body.classList.add("gast-modus");
-    aktuelleUserId = LOKALE_USER_ID;
-    bereichZeigen("kassenBereich");
-    kontoBereichVorbereiten();
-    kassenLaden();
+function itemType(item) {
+  // Alte Datensätze ohne Typ bleiben normale Weiterverkaufsware.
+  return item?.itemType === "personal" ? "personal" : "resale";
 }
 
-function gastModusBeenden() {
-    // Die lokalen Daten bleiben auf dem Gerät erhalten.
-    try { localStorage.removeItem(GAST_SCHLUESSEL); } catch (fehler) { /* ignorieren */ }
-    sessionStorage.removeItem("aktuelleKlassenkasseId");
-    location.reload();
+function listingStage(item) {
+  if (item?.status === "sold") return "sold";
+  return LISTING_STAGES.some(([value]) => value === item?.listingStatus)
+    ? item.listingStatus
+    : "eingelagert";
 }
 
-const supportKategorien = {
-    frage: "Frage",
-    bug: "Fehler oder Bug",
-    verbesserung: "Verbesserungsvorschlag"
-};
+function stageLabel(item) {
+  if (item?.status === "sold") return "Verkauft";
+  return LISTING_STAGES.find(([value]) => value === listingStage(item))?.[1] || "Eingelagert";
+}
 
-async function supportNachrichtSenden(event) {
+function updatePurchaseTypeFields() {
+  const personal = document.getElementById("purchase-item-type")?.value === "personal";
+  const price = document.getElementById("purchase-price");
+  const shipping = document.getElementById("purchase-shipping");
+  const priceField = document.getElementById("purchase-price-field");
+  const shippingField = document.getElementById("purchase-shipping-field");
+  const platformField = document.getElementById("purchase-platform-field");
+  const note = document.getElementById("personal-item-note");
+
+  if (!price || !shipping) return;
+  price.disabled = personal;
+  shipping.disabled = personal;
+  price.required = !personal;
+  price.value = personal ? "0" : (price.value === "0" ? "" : price.value);
+  shipping.value = personal ? "0" : shipping.value;
+  if (priceField) priceField.classList.toggle("field-disabled", personal);
+  if (shippingField) shippingField.classList.toggle("field-disabled", personal);
+  if (platformField) platformField.hidden = personal;
+  if (note) note.hidden = !personal;
+}
+
+document.getElementById("purchase-item-type")?.addEventListener("change", updatePurchaseTypeFields);
+
+let purchaseImage = "";
+
+document.getElementById("purchase-image")?.addEventListener("change", async event => {
+  const preview = document.getElementById("purchase-image-preview");
+  const files = Array.from(event.target.files || []).slice(0, 4);
+
+  purchaseImage = [];
+  if (preview) preview.hidden = true;
+  if (!files.length) return;
+
+  try {
+    purchaseImage = await Promise.all(files.map(file => compressImage(file, 600, 0.70)));
+    if (preview) {
+      preview.src = purchaseImage[0];
+      preview.hidden = false;
+    }
+  } catch {
+    event.target.value = "";
+    notify("Das Bild konnte nicht verarbeitet werden.");
+  }
+});
+
+document.getElementById("purchase-form").addEventListener(
+  "submit", event => {
     event.preventDefault();
-    const form = event.currentTarget;
-    const meldung = form.querySelector(".support-meldung");
-    const button = form.querySelector('button[type="submit"]');
-    const category = form.querySelector('[name="category"]').value;
-    const message = form.querySelector('[name="message"]').value.trim();
 
-    if (message.length < 5) {
-        meldung.textContent = "Bitte schreibe eine etwas genauere Nachricht.";
-        meldung.classList.add("meldung-fehler");
-        return;
+    if (isGuest && Number(localStorage.getItem(GUEST_COUNT_KEY) || 0) >= GUEST_LIMIT) {
+      notify("Du hast alle 5 kostenlosen Gast-Listings verwendet. Melde dich an, um unbegrenzt weiterzumachen.");
+      document.getElementById("auth-screen").hidden = false;
+      document.querySelector(".app").hidden = true;
+      showAuthMode("choice");
+      return;
+    }
+    const price = Number(
+      document.getElementById("purchase-price").value
+    );
+
+    const shipping = Number(
+      document.getElementById("purchase-shipping").value || 0
+    );
+
+    const name = document.getElementById("purchase-name")
+      .value.trim();
+
+    if (!name || price < 0 || shipping < 0) {
+      return notify("Bitte überprüfe deine Angaben.");
     }
 
-    button.disabled = true;
-    meldung.textContent = "Nachricht wird gesendet …";
-    meldung.classList.remove("meldung-fehler");
-    const { data, error } = await supabaseClient.functions.invoke("account-management", {
-        body: { action: "submit-support", category: category, message: message }
-    });
+    const personal = document.getElementById("purchase-item-type").value === "personal";
+    const item = {
+      id: crypto.randomUUID(),
+      name,
+      brand: document.getElementById("purchase-brand").value.trim(),
+      itemType: personal ? "personal" : "resale",
+      price: personal ? 0 : price,
+      shipping: personal ? 0 : shipping,
+      cost: personal ? 0 : price + shipping,
+      date: document.getElementById("purchase-date").value,
+      platform: personal ? "Eigener Kleiderschrank" : document.getElementById("purchase-platform").value,
+      image: Array.isArray(purchaseImage) ? (purchaseImage[0] || "") : purchaseImage,
+      images: Array.isArray(purchaseImage) ? purchaseImage : (purchaseImage ? [purchaseImage] : []),
+      expectedPrice: Number(document.getElementById("purchase-expected-price")?.value || 0),
+      barcode: document.getElementById("purchase-barcode")?.value.trim() || "",
+      notes: document.getElementById("purchase-notes")?.value.trim() || "",
+      status: "available",
+      listingStatus: "eingelagert"
+    };
 
-    button.disabled = false;
-    if (error || !data || !data.ok) {
-        let fehlerText = data && data.message ? data.message : "";
-        if (error) {
-            console.error("Support-Nachricht konnte nicht gesendet werden:", error);
-            const antwort = error.context;
-            if (antwort && typeof antwort.clone === "function") {
-                try {
-                    const fehlerAntwort = await antwort.clone().json();
-                    if (fehlerAntwort && fehlerAntwort.message) fehlerText = fehlerAntwort.message;
-                } catch (_) {
-                    // Bei Netzwerkfehlern gibt es manchmal keinen lesbaren Antworttext.
-                }
-            }
-        }
-        if (fehlerText === "Unbekannte Aktion.") {
-            fehlerText = "Der Support ist in Supabase noch nicht aktiviert. Bitte aktualisiere dort die Funktion „account-management“.";
-        }
-        meldung.textContent = fehlerText || "Deine Nachricht konnte nicht gesendet werden. Prüfe die Internetverbindung und versuche es erneut.";
-        meldung.classList.add("meldung-fehler");
-        return;
-    }
+    data.items.push(item);
+    if (isGuest) localStorage.setItem(GUEST_COUNT_KEY, String(Number(localStorage.getItem(GUEST_COUNT_KEY) || 0) + 1));
 
-    form.reset();
-    meldung.textContent = "Danke! Deine Nachricht wurde an den Support gesendet.";
-    meldung.classList.remove("meldung-fehler");
-    await supportNachrichtenLaden();
+    save();
+    event.target.reset();
+
+    purchaseImage = "";
+    const preview = document.getElementById("purchase-image-preview");
+    if (preview) preview.hidden = true;
+
+    document.getElementById("purchase-date").value = today();
+    document.getElementById("purchase-shipping").value = 0;
+    document.getElementById("purchase-expected-price").value = "";
+    document.getElementById("purchase-barcode").value = "";
+    document.getElementById("purchase-notes").value = "";
+    document.getElementById("purchase-item-type").value = "resale";
+    updatePurchaseTypeFields();
+
+    notify("Artikel erfolgreich gespeichert! ✓");
+  }
+);
+
+// ============================================
+// VERKAUFSVORSCHAU
+// ============================================
+
+function updateSalePreview() {
+  const id = document.getElementById("sale-item").value;
+  const item = getItem(id);
+
+  const price = Number(
+    document.getElementById("sale-price").value || 0
+  );
+
+  const fees = Number(
+    document.getElementById("sale-fees").value || 0
+  );
+
+  const shipping = Number(
+    document.getElementById("sale-shipping").value || 0
+  );
+
+  const shareField = document.getElementById("sale-share-field");
+  const shareInput = document.getElementById("sale-share-percent");
+  const isPersonal = itemType(item) === "personal";
+  if (shareField) shareField.hidden = !isPersonal;
+  const share = isPersonal ? Math.min(100, Math.max(0, Number(shareInput?.value || 100))) : 100;
+  const result = item
+    ? (price - fees - shipping) * share / 100 - Number(item.cost || 0)
+    : 0;
+
+  const preview = document.getElementById("sale-preview");
+
+  preview.textContent = money(result);
+  preview.style.color = result >= 0
+    ? "var(--green)"
+    : "var(--red)";
 }
 
-async function supportNachrichtenLaden() {
-    const bereiche = Array.from(document.querySelectorAll(".support-nachrichten"));
-    if (!bereiche.length || !aktuelleUserId || gastModus) return;
+["sale-item", "sale-price", "sale-fees", "sale-shipping", "sale-share-percent"]
+  .forEach(id => {
+    document.getElementById(id).addEventListener(
+      "input", updateSalePreview
+    );
 
-    bereiche.forEach(function (bereich) {
-        bereich.replaceChildren();
-        const laden = document.createElement("p");
-        laden.textContent = "Deine Support-Nachrichten werden geladen …";
-        bereich.appendChild(laden);
-    });
+    document.getElementById(id).addEventListener(
+      "change", updateSalePreview
+    );
+  });
 
-    const { data, error } = await supabaseClient.functions.invoke("account-management", {
-        body: { action: "list-support" }
-    });
+// ============================================
+// VERKÄUFE
+// ============================================
 
-    if (error || !data || !data.ok || !Array.isArray(data.messages)) {
-        console.error("Support-Nachrichten konnten nicht geladen werden:", error || (data && data.message));
-        bereiche.forEach(function (bereich) {
-            bereich.replaceChildren();
-            const hinweis = document.createElement("p");
-            hinweis.textContent = "Deine Nachrichten konnten gerade nicht geladen werden. Bitte aktualisiere es später erneut.";
-            hinweis.className = "support-ladefehler";
-            bereich.appendChild(hinweis);
-        });
-        return;
-    }
-
-    bereiche.forEach(function (bereich) {
-        bereich.replaceChildren();
-        if (data.messages.length === 0) {
-            const leer = document.createElement("p");
-            leer.textContent = "Du hast noch keine Support-Nachrichten gesendet.";
-            bereich.appendChild(leer);
-            return;
-        }
-
-        data.messages.forEach(function (nachricht) {
-            const karte = document.createElement("article");
-            karte.className = "support-nachrichten-karte";
-
-            const kopf = document.createElement("div");
-            kopf.className = "support-nachrichten-meta";
-            const art = document.createElement("strong");
-            art.textContent = supportKategorien[nachricht.category] || "Support-Nachricht";
-            const zeit = document.createElement("time");
-            zeit.dateTime = nachricht.created_at || "";
-            zeit.textContent = supportDatumFormatieren(nachricht.created_at);
-            kopf.append(art, zeit);
-
-            const text = document.createElement("p");
-            text.className = "support-eigene-nachricht";
-            text.textContent = nachricht.message || "";
-            karte.append(kopf, text);
-
-            if (nachricht.reply && nachricht.reply.trim()) {
-                const antwort = document.createElement("div");
-                antwort.className = "support-antwort";
-                const antwortTitel = document.createElement("strong");
-                antwortTitel.textContent = "Antwort vom Support";
-                const antwortText = document.createElement("p");
-                antwortText.textContent = nachricht.reply;
-                antwort.append(antwortTitel, antwortText);
-                if (nachricht.replied_at) {
-                    const antwortZeit = document.createElement("time");
-                    antwortZeit.dateTime = nachricht.replied_at;
-                    antwortZeit.textContent = supportDatumFormatieren(nachricht.replied_at);
-                    antwort.appendChild(antwortZeit);
-                }
-                karte.appendChild(antwort);
-            } else {
-                const offen = document.createElement("p");
-                offen.className = "support-antwort-offen";
-                offen.textContent = "Noch keine Antwort vom Support.";
-                karte.appendChild(offen);
-            }
-
-            bereich.appendChild(karte);
-        });
-    });
-}
-
-function supportDatumFormatieren(wert) {
-    if (!wert) return "Datum unbekannt";
-    const datum = new Date(wert);
-    if (Number.isNaN(datum.getTime())) return "Datum unbekannt";
-    return new Intl.DateTimeFormat("de-DE", { dateStyle: "medium", timeStyle: "short" }).format(datum);
-}
-
-function authMeldungSetzen(elementId, text, istFehler) {
-    const element = document.getElementById(elementId);
-    if (!element) return;
-    element.textContent = text;
-    element.classList.toggle("meldung-fehler", Boolean(istFehler));
-}
-
-function seitenAdresse() {
-    return location.href.split(/[#?]/)[0];
-}
-
-function emailGueltig(email) {
-    return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email) && email.length <= 254;
-}
-
-function formularAnzeigen(id) {
-    ["anmeldeFormular", "passwortVergessenForm", "passwortNeuForm"].forEach(function (formId) {
-        document.getElementById(formId).classList.toggle("versteckt", formId !== id);
-    });
-}
-
-function kontoBereichVorbereiten() {
-    document.getElementById("kontoLoeschBestaetigung").value = "";
-    document.getElementById("kontoLoeschenButton").disabled = true;
-    authMeldungSetzen("kontoLoeschenMeldung", "", false);
-}
-
-function kontoEmailSetzen(user) {
-    const anzeige = document.getElementById("kontoEmailAnzeige");
-    if (anzeige) anzeige.textContent = user && user.email ? "Angemeldet als " + user.email : "";
-}
-
-function neuesPasswortFormularZeigen() {
-    bereichZeigen("authBereich");
-    formularAnzeigen("passwortNeuForm");
-    authMeldungSetzen("passwortNeuMeldung", "", false);
-}
-
-function linkFehlerPruefen() {
-    if (!/error_code=|error=access_denied/.test(location.hash)) return;
-    history.replaceState(null, "", seitenAdresse());
-    passwortWiederherstellung = false;
-    formularAnzeigen("anmeldeFormular");
-    authMeldungSetzen("authFehler", "Der Link ist abgelaufen oder wurde schon benutzt. Fordere über „Passwort vergessen?“ einen neuen an.", true);
-}
-
-async function nachAnmeldung(user) {
-    gastModus = false;
-    try { localStorage.removeItem(GAST_SCHLUESSEL); } catch (fehler) { /* ignorieren */ }
-    document.body.classList.remove("gast-modus");
-    aktuelleUserId = user.id;
-    kontoEmailSetzen(user);
-    bereichZeigen("kassenBereich");
-    kontoBereichVorbereiten();
-    await kassenLaden();
-    await supportNachrichtenLaden();
-}
-
-async function registrieren() {
-    const email = document.getElementById("emailInput").value.trim().toLowerCase();
-    const passwort = document.getElementById("passwortInput").value;
-
-    if (email === "" || passwort === "") {
-        authMeldungSetzen("authFehler", "Bitte E-Mail-Adresse und Passwort eintragen.", true);
-        return;
-    }
-    if (!emailGueltig(email)) {
-        authMeldungSetzen("authFehler", "Bitte gib eine gültige E-Mail-Adresse ein.", true);
-        return;
-    }
-    if (passwort.length < 8 || passwort.length > 128) {
-        authMeldungSetzen("authFehler", "Das Passwort muss mindestens 8 Zeichen haben.", true);
-        return;
-    }
-
-    const { data, error } = await supabaseClient.auth.signUp({
-        email: email,
-        password: passwort,
-        options: { emailRedirectTo: seitenAdresse() }
-    });
-
-    if (error) {
-        console.error("Fehler beim Erstellen des Kontos:", error);
-        const zuViele = error.status === 429;
-        authMeldungSetzen("authFehler", zuViele
-            ? "Zu viele Versuche. Bitte warte ein paar Minuten und probiere es dann erneut."
-            : "Das Konto konnte nicht erstellt werden. Prüfe die Eingaben oder versuche es später erneut.", true);
-        return;
-    }
-
-    if (data.session) {
-        authMeldungSetzen("authFehler", "", false);
-        await nachAnmeldung(data.user);
-        return;
-    }
-
-    authMeldungSetzen("authFehler", "Fast geschafft: Wenn die Adresse noch nicht registriert war, haben wir dir eine E-Mail geschickt. Klicke auf den Link darin, danach kannst du dich anmelden. Schau auch im Spam-Ordner nach.", false);
-}
-
-async function anmelden() {
-    const email = document.getElementById("emailInput").value.trim().toLowerCase();
-    const passwort = document.getElementById("passwortInput").value;
-
-    if (email === "" || passwort === "") {
-        authMeldungSetzen("authFehler", "Bitte E-Mail-Adresse und Passwort eintragen.", true);
-        return;
-    }
-
-    const { data, error } = await supabaseClient.auth.signInWithPassword({
-        email: email,
-        password: passwort
-    });
-
-    if (error) {
-        if (error.code === "email_not_confirmed" || /not confirmed/i.test(error.message || "")) {
-            authMeldungSetzen("authFehler", "Bitte bestätige zuerst deine E-Mail-Adresse. Den Link findest du in deinem Postfach (auch im Spam-Ordner).", true);
-        } else if (error.status === 429) {
-            authMeldungSetzen("authFehler", "Zu viele Versuche. Bitte warte ein paar Minuten.", true);
-        } else {
-            authMeldungSetzen("authFehler", "Anmeldung nicht möglich. Prüfe E-Mail-Adresse und Passwort.", true);
-        }
-        return;
-    }
-
-    authMeldungSetzen("authFehler", "", false);
-    await nachAnmeldung(data.user);
-}
-
-async function passwortLinkAnfordern(event) {
+document.getElementById("sale-form").addEventListener(
+  "submit", event => {
     event.preventDefault();
-    const email = document.getElementById("wiederherstellungEmailInput").value.trim().toLowerCase();
-    const button = document.getElementById("passwortLinkButton");
 
-    if (!emailGueltig(email)) {
-        authMeldungSetzen("passwortResetMeldung", "Bitte gib eine gültige E-Mail-Adresse ein.", true);
-        return;
+    const item = getItem(
+      document.getElementById("sale-item").value
+    );
+
+    if (!item || item.status !== "available") {
+      return notify("Bitte wähle einen verfügbaren Artikel.");
     }
 
-    button.disabled = true;
-    authMeldungSetzen("passwortResetMeldung", "Einen Moment …", false);
-    const { error } = await supabaseClient.auth.resetPasswordForEmail(email, { redirectTo: seitenAdresse() });
-    button.disabled = false;
+    const sale = {
+      id: crypto.randomUUID(),
+      itemId: item.id,
+      price: Number(document.getElementById("sale-price").value),
+      fees: Number(document.getElementById("sale-fees").value || 0),
+      shipping: Number(document.getElementById("sale-shipping").value || 0),
+      mySharePercent: itemType(item) === "personal"
+        ? Number(document.getElementById("sale-share-percent").value || 100)
+        : 100,
+      date: document.getElementById("sale-date").value,
+      platform: document.getElementById("sale-platform").value
+    };
 
-    if (error && error.status === 429) {
-        authMeldungSetzen("passwortResetMeldung", "Zu viele Anfragen. Bitte warte ein paar Minuten und versuche es dann erneut.", true);
-        return;
+    if (
+      !Number.isFinite(sale.price) ||
+      sale.price < 0 ||
+      sale.fees < 0 ||
+      sale.shipping < 0 ||
+      !Number.isFinite(sale.mySharePercent) ||
+      sale.mySharePercent < 1 ||
+      sale.mySharePercent > 100
+    ) {
+      return notify("Bitte überprüfe die Beträge.");
     }
-    if (error) console.error("Fehler beim Anfordern des Passwort-Links:", error);
 
-    // Absichtlich immer dieselbe Antwort, damit niemand herausfinden kann, wer ein Konto hat.
-    authMeldungSetzen("passwortResetMeldung", "Wenn zu dieser E-Mail-Adresse ein Konto gehört, haben wir dir einen Link zum Zurücksetzen geschickt. Schau auch im Spam-Ordner nach.", false);
-}
+    item.status = "sold";
+    data.sales.push(sale);
 
-async function neuesPasswortSpeichern(event) {
+    save();
+
+    event.target.reset();
+
+    document.getElementById("sale-date").value = today();
+    document.getElementById("sale-fees").value = 0;
+    document.getElementById("sale-shipping").value = 0;
+    document.getElementById("sale-share-percent").value = 100;
+    document.getElementById("sale-share-field").hidden = true;
+
+    notify("Verkauf erfolgreich gespeichert! ✓");
+  }
+);
+
+// ============================================
+// AUSGABEN
+// ============================================
+
+document.getElementById("expense-form").addEventListener(
+  "submit", event => {
     event.preventDefault();
-    const passwort = document.getElementById("neuesPasswortInput").value;
-    const wiederholung = document.getElementById("neuesPasswortWiederholungInput").value;
 
-    if (passwort.length < 8 || passwort.length > 128) {
-        authMeldungSetzen("passwortNeuMeldung", "Das neue Passwort muss mindestens 8 Zeichen haben.", true);
-        return;
-    }
-    if (passwort !== wiederholung) {
-        authMeldungSetzen("passwortNeuMeldung", "Die beiden Passwörter sind nicht gleich.", true);
-        return;
-    }
+    const expense = {
+      id: crypto.randomUUID(),
+      name: document.getElementById("expense-name").value.trim(),
+      amount: Number(document.getElementById("expense-amount").value),
+      category: document.getElementById("expense-category").value,
+      date: document.getElementById("expense-date").value
+    };
 
-    const button = document.getElementById("passwortNeuButton");
-    button.disabled = true;
-    const { error } = await supabaseClient.auth.updateUser({ password: passwort });
-    button.disabled = false;
-
-    if (error) {
-        console.error("Fehler beim Speichern des neuen Passworts:", error);
-        authMeldungSetzen("passwortNeuMeldung", error.code === "same_password"
-            ? "Das neue Passwort muss sich vom alten unterscheiden."
-            : "Das Passwort konnte nicht geändert werden. Der Link ist vielleicht abgelaufen. Fordere einen neuen an.", true);
-        return;
+    if (
+      !expense.name ||
+      !Number.isFinite(expense.amount) ||
+      expense.amount <= 0
+    ) {
+      return notify("Bitte gültige Angaben machen.");
     }
 
-    document.getElementById("neuesPasswortInput").value = "";
-    document.getElementById("neuesPasswortWiederholungInput").value = "";
-    passwortWiederherstellung = false;
-    gastModus = false;
-    try { localStorage.removeItem(GAST_SCHLUESSEL); } catch (fehler) { /* ignorieren */ }
-    document.body.classList.remove("gast-modus");
-    history.replaceState(null, "", seitenAdresse());
-    await pruefeEingeloggt();
+    data.expenses.push(expense);
+
+    save();
+
+    event.target.reset();
+    document.getElementById("expense-date").value = today();
+
+    notify("Ausgabe gespeichert! ✓");
+  }
+);
+
+// ============================================
+// BEARBEITEN
+// ============================================
+
+const PLATFORMS = ["Vinted", "Kleinanzeigen", "eBay", "Sonstige"];
+const CATEGORIES = ["Verpackung", "Werbung", "Sonstiges"];
+
+let editing = null; // { type, id, image }  (image: undefined = unverändert, "" = entfernt)
+
+function optionsHTML(list, selected) {
+  const all = !selected || list.includes(selected) ? list : [...list, selected];
+  return all
+    .map(v => `<option${v === selected ? " selected" : ""}>${escapeHTML(v)}</option>`)
+    .join("");
 }
 
-// ---------- ANZEIGE WECHSELN ----------
-
-function bereichZeigen(name) {
-    ["authBereich", "kassenBereich", "appBereich"].forEach(function (id) {
-        document.getElementById(id).classList.toggle("versteckt", id !== name);
-    });
+function field(label, id, type, value, extra = "") {
+  return `<label>${label}<input id="${id}" type="${type}" value="${escapeHTML(value ?? "")}" ${extra}></label>`;
 }
 
-// ---------- LOGIN ----------
+function closeEdit() {
+  const modal = document.getElementById("edit-modal");
+  if (modal) modal.hidden = true;
+  editing = null;
+  const fields = document.getElementById("edit-fields");
+  if (fields) fields.innerHTML = "";
+}
 
-async function kontoUndDatenLoeschen() {
-    const button = document.getElementById("kontoLoeschenButton");
-    const meldungId = "kontoLoeschenMeldung";
-    if (document.getElementById("kontoLoeschBestaetigung").value.trim().toLocaleUpperCase("de") !== "LÖSCHEN") {
-        authMeldungSetzen(meldungId, "Tippe zuerst LÖSCHEN in das Bestätigungsfeld.", true);
-        return;
-    }
-    if (!confirm("Wirklich fortfahren? Dein Konto und alle Klassenkassen-Daten werden dauerhaft gelöscht.")) return;
+function openEdit(type, id) {
+  const fields = document.getElementById("edit-fields");
+  const modal = document.getElementById("edit-modal");
+  if (!fields || !modal) return notify("Bearbeiten-Fenster fehlt in der index.html.");
 
-    button.disabled = true;
-    authMeldungSetzen(meldungId, "Konto und Daten werden gelöscht …", false);
-    const { data, error } = await supabaseClient.functions.invoke("account-management", {
-        body: { action: "delete-account" }
+  let title = "";
+  let html = "";
+
+  if (type === "item") {
+    const item = getItem(id);
+    if (!item) return;
+    title = "Artikel bearbeiten";
+    html =
+      field("Artikelname", "edit-name", "text", item.name, "required") +
+      field("Marke", "edit-brand", "text", item.brand) +
+      `<label>Artikelart<select id="edit-item-type">
+        <option value="resale" ${itemType(item) === "resale" ? "selected" : ""}>Für den Weiterverkauf gekauft</option>
+        <option value="personal" ${itemType(item) === "personal" ? "selected" : ""}>Aus meinem eigenen Kleiderschrank</option>
+      </select></label>` +
+      `<label id="edit-price-field">Einkaufspreis (€)<input id="edit-price" type="number" min="0" step="0.01" value="${escapeHTML(item.price ?? 0)}" required></label>` +
+      `<label id="edit-shipping-field">Einkaufsversand (€)<input id="edit-shipping" type="number" min="0" step="0.01" value="${escapeHTML(item.shipping ?? 0)}"></label>` +
+      field("Einkaufs-/Besitzdatum", "edit-date", "date", item.date, "required") +
+      field("Erwarteter Verkaufspreis (€)", "edit-expected-price", "number", item.expectedPrice || 0, 'min="0" step="0.01"') +
+      field("Barcode / Artikelnummer", "edit-barcode", "text", item.barcode || "") +
+      `<label class="full">Notizen<textarea id="edit-notes" rows="2" maxlength="1000">${escapeHTML(item.notes || "")}</textarea></label>` +
+      `<label id="edit-platform-field">Einkaufsplattform<select id="edit-platform">${optionsHTML(PLATFORMS, item.platform)}</select></label>` +
+      `<label class="full">Weiteres / neues Foto<input id="edit-image" type="file" accept="image/*"></label>` +
+      `<div class="edit-image-row full">
+         <img id="edit-image-preview" class="thumb big" alt="" ${item.image ? `src="${escapeHTML(item.image)}"` : "hidden"}>
+         <button type="button" class="ghost" id="edit-image-remove" ${item.image ? "" : "hidden"}>Foto entfernen</button>
+       </div>`;
+  } else if (type === "sale") {
+    const sale = data.sales.find(s => s.id === id);
+    if (!sale) return;
+    const item = getItem(sale.itemId);
+    title = "Verkauf bearbeiten";
+    html =
+      `<p class="full">Artikel: ${escapeHTML(item?.name || "Unbekannt")}</p>` +
+      field("Verkaufspreis (€)", "edit-price", "number", sale.price, 'min="0" step="0.01" required') +
+      field("Verkaufsgebühren (€)", "edit-fees", "number", sale.fees ?? 0, 'min="0" step="0.01"') +
+      field("Deine Versandkosten (€)", "edit-shipping", "number", sale.shipping ?? 0, 'min="0" step="0.01"') +
+      (itemType(item) === "personal" ? field("Dein Anteil am Verkauf (%)", "edit-share-percent", "number", sale.mySharePercent ?? 100, 'min="1" max="100" step="1"') : "") +
+      field("Verkaufsdatum", "edit-date", "date", sale.date, "required") +
+      `<label>Plattform<select id="edit-platform">${optionsHTML(PLATFORMS, sale.platform)}</select></label>`;
+  } else if (type === "expense") {
+    const expense = data.expenses.find(e => e.id === id);
+    if (!expense) return;
+    title = "Ausgabe bearbeiten";
+    html =
+      field("Beschreibung", "edit-name", "text", expense.name, "required") +
+      field("Betrag (€)", "edit-amount", "number", expense.amount, 'min="0.01" step="0.01" required') +
+      `<label>Kategorie<select id="edit-category">${optionsHTML(CATEGORIES, expense.category)}</select></label>` +
+      field("Datum", "edit-date", "date", expense.date, "required");
+  } else {
+    return;
+  }
+
+  editing = { type, id, image: undefined };
+  document.getElementById("edit-title").textContent = title;
+  fields.innerHTML = html;
+  modal.hidden = false;
+
+  const editType = document.getElementById("edit-item-type");
+  if (editType) {
+    const updateEditTypeFields = () => {
+      const personal = editType.value === "personal";
+      const price = document.getElementById("edit-price");
+      const shipping = document.getElementById("edit-shipping");
+      const priceField = document.getElementById("edit-price-field");
+      const shippingField = document.getElementById("edit-shipping-field");
+      const platformField = document.getElementById("edit-platform-field");
+      price.disabled = personal;
+      shipping.disabled = personal;
+      price.required = !personal;
+      if (personal) {
+        price.value = "0";
+        shipping.value = "0";
+      }
+      priceField.classList.toggle("field-disabled", personal);
+      shippingField.classList.toggle("field-disabled", personal);
+      platformField.hidden = personal;
+      if (!personal) {
+        const platform = document.getElementById("edit-platform");
+        if (platform?.value === "Eigener Kleiderschrank") platform.value = "Vinted";
+      }
+    };
+    editType.addEventListener("change", updateEditTypeFields);
+    updateEditTypeFields();
+  }
+
+  // Foto-Steuerung (nur bei Artikeln)
+  const fileInput = document.getElementById("edit-image");
+  if (fileInput) {
+    const preview = document.getElementById("edit-image-preview");
+    const removeBtn = document.getElementById("edit-image-remove");
+
+    fileInput.addEventListener("change", async () => {
+      const file = fileInput.files[0];
+      if (!file) return;
+      try {
+        editing.image = await compressImage(file);
+        preview.src = editing.image;
+        preview.hidden = false;
+        removeBtn.hidden = false;
+      } catch {
+        fileInput.value = "";
+        notify("Das Bild konnte nicht verarbeitet werden.");
+      }
     });
 
-    if (error || !data || !data.ok) {
-        button.disabled = false;
-        authMeldungSetzen(meldungId, data && data.message ? data.message : "Der Kontoservice ist noch nicht erreichbar. Es wurde keine Löschbestätigung erhalten.", true);
-        if (error) console.error("Fehler beim Löschen des Kontos:", error);
-        return;
+    removeBtn.addEventListener("click", () => {
+      editing.image = "";
+      preview.removeAttribute("src");
+      preview.hidden = true;
+      removeBtn.hidden = true;
+      fileInput.value = "";
+    });
+  }
+}
+
+document.getElementById("edit-form")?.addEventListener("submit", event => {
+  event.preventDefault();
+  if (!editing) return;
+
+  const val = id => document.getElementById(id).value;
+  const num = id => Number(val(id) || 0);
+
+  if (editing.type === "item") {
+    const item = getItem(editing.id);
+    if (!item) return closeEdit();
+
+    const name = val("edit-name").trim();
+    const price = num("edit-price");
+    const shipping = num("edit-shipping");
+
+    if (!name || !Number.isFinite(price) || !Number.isFinite(shipping) || price < 0 || shipping < 0) {
+      return notify("Bitte überprüfe deine Angaben.");
     }
 
-    sessionStorage.removeItem("aktuelleKlassenkasseId");
+    const personal = val("edit-item-type") === "personal";
+    Object.assign(item, {
+      name,
+      brand: val("edit-brand").trim(),
+      itemType: personal ? "personal" : "resale",
+      price: personal ? 0 : price,
+      shipping: personal ? 0 : shipping,
+      cost: personal ? 0 : price + shipping,
+      date: val("edit-date"),
+      platform: personal ? "Eigener Kleiderschrank" : val("edit-platform"),
+      expectedPrice: num("edit-expected-price"),
+      barcode: val("edit-barcode").trim(),
+      notes: val("edit-notes").trim()
+    });
+
+    if (editing.image !== undefined) { item.image = editing.image; item.images = editing.image ? [editing.image] : []; }
+  }
+
+  if (editing.type === "sale") {
+    const sale = data.sales.find(s => s.id === editing.id);
+    if (!sale) return closeEdit();
+
+    const price = num("edit-price");
+    const fees = num("edit-fees");
+    const shipping = num("edit-shipping");
+    const saleItem = getItem(sale.itemId);
+    const sharePercent = itemType(saleItem) === "personal" ? num("edit-share-percent") : 100;
+
+    if (![price, fees, shipping, sharePercent].every(Number.isFinite) || price < 0 || fees < 0 || shipping < 0 || sharePercent < 1 || sharePercent > 100) {
+      return notify("Bitte überprüfe die Beträge.");
+    }
+
+    Object.assign(sale, {
+      price,
+      fees,
+      shipping,
+      mySharePercent: sharePercent,
+      date: val("edit-date"),
+      platform: val("edit-platform")
+    });
+  }
+
+  if (editing.type === "expense") {
+    const expense = data.expenses.find(e => e.id === editing.id);
+    if (!expense) return closeEdit();
+
+    const name = val("edit-name").trim();
+    const amount = num("edit-amount");
+
+    if (!name || !Number.isFinite(amount) || amount <= 0) {
+      return notify("Bitte gültige Angaben machen.");
+    }
+
+    Object.assign(expense, {
+      name,
+      amount,
+      category: val("edit-category"),
+      date: val("edit-date")
+    });
+  }
+
+  closeEdit();
+  save();
+  notify("Änderungen gespeichert! ✓");
+});
+
+document.getElementById("edit-cancel")?.addEventListener("click", closeEdit);
+
+document.getElementById("edit-modal")?.addEventListener("click", event => {
+  if (event.target.id === "edit-modal") closeEdit();
+});
+
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && editing) closeEdit();
+});
+
+// ============================================
+// LÖSCHEN
+// ============================================
+
+function deleteEntry(type, id) {
+  if (type === "expense") {
+    if (!confirm("Diese Ausgabe wirklich löschen?")) return;
+    data.expenses = data.expenses.filter(e => e.id !== id);
+  }
+
+  if (type === "sale") {
+    const sale = data.sales.find(s => s.id === id);
+    if (!sale) return;
+
+    if (!confirm("Diesen Verkauf löschen? Der Artikel ist danach wieder im Lager verfügbar.")) return;
+
+    data.sales = data.sales.filter(s => s.id !== id);
+    const item = getItem(sale.itemId);
+    if (item) item.status = "available";
+  }
+
+  if (type === "item") {
+    const item = getItem(id);
+    if (!item) return;
+
+    const linked = data.sales.some(s => s.itemId === id);
+    if (linked) {
+      return notify("Dieser Artikel hat einen Verkauf in der Historie. Lösche zuerst den Verkauf, wenn du den Artikel entfernen möchtest.");
+    }
+
+    if (!confirm(`„${item.name}“ wirklich löschen?`)) return;
+    data.items = data.items.filter(i => i.id !== id);
+  }
+
+  save();
+  notify("Gelöscht.");
+}
+
+// Klicks auf „Bearbeiten“ und „Löschen“ in allen Tabellen
+document.addEventListener("click", event => {
+  const button = event.target.closest("[data-action]");
+  if (!button) return;
+
+  const { action, type, id } = button.dataset;
+  if (action === "edit") openEdit(type, id);
+  if (action === "delete") deleteEntry(type, id);
+  if (action === "qr") openItemQR(id);
+  if (action === "duplicate") duplicateItem(id);
+  if (action === "view-item") openItemDetail(id);
+});
+
+document.addEventListener("change", event => {
+  const control = event.target.closest('[data-action="stage"]');
+  if (!control) return;
+  const item = getItem(control.dataset.id);
+  if (!item || item.status === "sold") return;
+  item.listingStatus = control.value;
+  save();
+  notify("Artikelstatus aktualisiert.");
+});
+
+// ============================================
+// LAGER: SUCHE UND FILTER
+// ============================================
+
+["inventory-search", "inventory-filter", "inventory-type-filter", "inventory-sort"].forEach(id => {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.addEventListener("input", () => renderInventory());
+  el.addEventListener("change", () => renderInventory());
+});
+
+let inventoryView = "grid";
+document.getElementById("inventory-grid-view")?.addEventListener("click", () => {
+  inventoryView = "grid";
+  renderInventory();
+});
+document.getElementById("inventory-table-view")?.addEventListener("click", () => {
+  inventoryView = "table";
+  renderInventory();
+});
+
+// ============================================
+// QR-CODES, ARTIKELDETAILS, DUPLIZIEREN
+// ============================================
+function openItemQR(id) {
+  if (!qrEnabled()) return notify("Die QR-Code-Funktion ist in den Einstellungen deaktiviert.");
+  const item = getItem(id); if (!item) return;
+  const modal = document.getElementById("qr-modal");
+  const host = document.getElementById("qr-code");
+  host.innerHTML = "";
+  const url = new URL(window.location.href); url.searchParams.set("item", id); url.hash = "";
+  document.getElementById("qr-title").textContent = `QR-Code · ${item.name}`;
+  document.getElementById("qr-description").textContent = "Beim Scannen wird dieser Artikel in StockProfit geöffnet. Auf anderen Geräten ist eine Anmeldung mit demselben Konto erforderlich.";
+  if (window.QRCode) new QRCode(host, { text: url.toString(), width: 220, height: 220, correctLevel: QRCode.CorrectLevel.M });
+  else host.textContent = "QR-Code-Bibliothek konnte nicht geladen werden. Bitte Internetverbindung prüfen.";
+  modal.hidden = false;
+}
+function openItemDetail(id) {
+  const item = getItem(id); if (!item) return;
+  const sale = data.sales.find(s => s.itemId === id);
+  const duration = sale ? Math.max(0, Math.round((new Date(sale.date) - new Date(item.date)) / 86400000)) : null;
+  document.getElementById("item-detail-content").innerHTML = `<h3>${escapeHTML(item.name)}</h3><p>${escapeHTML(item.brand || "")}</p>${(item.images?.length ? item.images : (item.image ? [item.image] : [])).map(src => `<img class="detail-image" src="${escapeHTML(src)}" alt="">`).join("")}<p><b>Status:</b> ${escapeHTML(stageLabel(item))}</p><p><b>Einkauf:</b> ${formatDate(item.date)} · ${money(item.cost || 0)}</p><p><b>Erwarteter Verkauf:</b> ${money(item.expectedPrice || 0)}</p>${sale ? `<p><b>Verkauft am:</b> ${formatDate(sale.date)} · Dauer: ${duration} Tage</p>` : ""}<p>${escapeHTML(item.notes || "Keine Notizen")}</p><p><b>Barcode:</b> ${escapeHTML(item.barcode || "–")}</p>`;
+  document.getElementById("item-detail-modal").hidden = false;
+}
+function duplicateItem(id) {
+  const item = getItem(id); if (!item) return;
+  if (isGuest && Number(localStorage.getItem(GUEST_COUNT_KEY) || 0) >= GUEST_LIMIT) return notify("Gastlimit erreicht. Melde dich an, um weitere Listings anzulegen.");
+  const copy = { ...item, id: crypto.randomUUID(), name: `${item.name} (Kopie)`, status: "available", listingStatus: "eingelagert", images: [...(item.images || (item.image ? [item.image] : []))] };
+  delete copy.createdAt; data.items.push(copy);
+  if (isGuest) localStorage.setItem(GUEST_COUNT_KEY, String(Number(localStorage.getItem(GUEST_COUNT_KEY) || 0) + 1));
+  save(); notify("Artikel dupliziert.");
+}
+document.querySelectorAll("[data-close-modal]").forEach(button => button.addEventListener("click", () => { const el = document.getElementById(button.dataset.closeModal); if (el) el.hidden = true; }));
+document.getElementById("qr-print")?.addEventListener("click", () => { const html = document.getElementById("qr-code").innerHTML; const win = window.open("", "_blank", "width=420,height=520"); if (!win) return notify("Pop-up wurde blockiert."); win.document.write(`<html><body style="font-family:Arial;text-align:center;padding:30px"><h2>${escapeHTML(document.getElementById("qr-title").textContent)}</h2>${html}</body></html>`); win.document.close(); win.print(); });
+
+// ============================================
+// TABELLEN
+// ============================================
+
+function tableOrEmpty(headers, rows, message) {
+  if (!rows.length) {
+    return `<div class="empty">${message}</div>`;
+  }
+
+  return `
+    <table>
+      <thead>
+        <tr>${headers.map(h => `<th>${h}</th>`).join("")}</tr>
+      </thead>
+      <tbody>${rows.join("")}</tbody>
+    </table>
+  `;
+}
+
+// ============================================
+// DASHBOARD
+// ============================================
+
+function renderDashboard() {
+  const revenue = data.sales.reduce(
+    (sum, sale) => sum + sale.price, 0
+  );
+
+  const salesProfit = data.sales.reduce((sum, sale) => {
+    const item = getItem(sale.itemId);
+    return sum + (item ? profit(sale, item) : 0);
+  }, 0);
+
+  const expenses = data.expenses.reduce(
+    (sum, e) => sum + e.amount, 0
+  );
+
+  document.getElementById("total-revenue").textContent =
+    money(revenue);
+
+  document.getElementById("total-profit").textContent =
+    money(totalResult());
+
+  document.getElementById("total-sales").textContent =
+    data.sales.length;
+
+  document.getElementById("total-stock").textContent =
+    data.items.filter(i => i.status === "available").length;
+
+  const recent = [...data.sales]
+    .sort((a, b) => b.date.localeCompare(a.date))
+    .slice(0, 5);
+
+  document.getElementById("recent-sales").innerHTML =
+    tableOrEmpty(
+      ["Artikel", "Datum", "Umsatz", "Gewinn"],
+      recent.map(sale => {
+        const item = getItem(sale.itemId);
+        const result = item ? profit(sale, item) : 0;
+
+        return `
+          <tr>
+            <td>${itemCell(item)}</td>
+            <td>${formatDate(sale.date)}</td>
+            <td>${money(sale.price)}</td>
+            <td class="${result >= 0 ? "positive" : "negative"}">
+              ${money(result)}
+            </td>
+          </tr>
+        `;
+      }),
+      "Noch keine Verkäufe vorhanden."
+    );
+
+  renderDashboardReminders();
+  renderForecastAndGoal();
+}
+
+function renderForecastAndGoal() {
+  const open = data.items.filter(i => i.status !== "sold");
+  const forecast = open.reduce((sum, item) => sum + Math.max(0, Number(item.expectedPrice || 0) - Number(item.cost || 0)), 0);
+  const forecastEl = document.getElementById("forecast-value"); if (forecastEl) forecastEl.textContent = money(forecast);
+  const expectedCount = open.filter(i => Number(i.expectedPrice || 0) > 0).length;
+  const note = document.getElementById("forecast-note"); if (note) note.textContent = `${expectedCount} von ${open.length} offenen Artikeln mit Verkaufspreis kalkuliert.`;
+  const goal = Number(localStorage.getItem(`stockprofit_month_goal_${currentUser?.id || "guest"}`) || 0);
+  const input = document.getElementById("monthly-goal-input"); if (input && document.activeElement !== input) input.value = goal || "";
+  const monthProfit = totalResult(today().slice(0,7));
+  const percent = goal > 0 ? Math.max(0, Math.min(100, monthProfit / goal * 100)) : 0;
+  const text = document.getElementById("goal-progress-text"); if (text) text.textContent = `${Math.round(percent)} %`;
+  const bar = document.getElementById("goal-progress-bar"); if (bar) bar.style.width = `${percent}%`;
+  const goalNote = document.getElementById("goal-progress-note"); if (goalNote) goalNote.textContent = goal ? `${money(monthProfit)} von ${money(goal)} Monatsziel erreicht.` : "Lege dein Monatsziel fest.";
+  updateGuestCounter();
+}
+
+document.getElementById("monthly-goal-input")?.addEventListener("change", event => { const value = Math.max(0, Number(event.target.value || 0)); localStorage.setItem(`stockprofit_month_goal_${currentUser?.id || "guest"}`, String(value)); renderForecastAndGoal(); });
+["widget-forecast", "widget-goal"].forEach(id => document.getElementById(id)?.addEventListener("change", () => { localStorage.setItem(`stockprofit_${id}`, document.getElementById(id).checked ? "1" : "0"); applyDashboardWidgets(); }));
+function applyDashboardWidgets() { const a = document.getElementById("forecast-widget"), b = document.getElementById("goal-widget"); if (a) a.hidden = localStorage.getItem("stockprofit_widget-forecast") === "0"; if (b) b.hidden = localStorage.getItem("stockprofit_widget-goal") === "0"; }
+document.getElementById("export-pdf")?.addEventListener("click", () => window.print());
+document.getElementById("show-legal")?.addEventListener("click", () => { document.getElementById("legal-modal").hidden = false; });
+document.getElementById("stats-period")?.addEventListener("change", renderExtraAnalytics);
+
+function renderExtraAnalytics() {
+  const period = document.getElementById("stats-period")?.value || "all";
+  const cutoff = new Date(); if (period === "month") cutoff.setDate(1); else if (period === "year") cutoff.setMonth(0,1); else if (period === "90") cutoff.setDate(cutoff.getDate()-90);
+  const sales = data.sales.filter(s => period === "all" || new Date(s.date + "T12:00:00") >= cutoff);
+  const aggregate = keyFn => { const map = new Map(); sales.forEach(s => { const item = getItem(s.itemId); if (!item) return; const key = keyFn(s,item) || "Unbekannt"; map.set(key,(map.get(key)||0)+profit(s,item)); }); return [...map.entries()].sort((a,b)=>b[1]-a[1]); };
+  const renderList = (id, rows) => { const el=document.getElementById(id); if (el) el.innerHTML = rows.length ? rows.slice(0,6).map(([k,v])=>`<div class="analytics-row"><span>${escapeHTML(k)}</span><strong>${money(v)}</strong></div>`).join("") : "<small>Noch keine Daten.</small>"; };
+  renderList("brand-stats", aggregate((s,i)=>i.brand || "Ohne Marke")); renderList("platform-stats", aggregate(s=>s.platform || "Sonstige"));
+  const top = aggregate((s,i)=>i.name); renderList("best-item-stats", top.slice(0,3));
+  const durations = sales.map(s=>{const i=getItem(s.itemId); return i ? Math.max(0,Math.round((new Date(s.date)-new Date(i.date))/86400000)) : null;}).filter(x=>x!==null);
+  const el=document.getElementById("duration-stats"); if(el) el.innerHTML=durations.length ? `<div class="analytics-row"><span>Durchschnittliche Verkaufsdauer</span><strong>${Math.round(durations.reduce((a,b)=>a+b,0)/durations.length)} Tage</strong></div><div class="analytics-row"><span>Schnellster Verkauf</span><strong>${Math.min(...durations)} Tage</strong></div>` : "<small>Noch keine Verkäufe.</small>";
+}
+
+function renderDashboardReminders() {
+  const host = document.getElementById("dashboard-reminders");
+  if (!host) return;
+  const daysLimit = Number(localStorage.getItem("stockprofit_reminder_days") || 30);
+  const now = new Date();
+  const reminders = data.items.filter(item => item.status !== "sold").map(item => {
+    const age = Math.floor((now - new Date((item.date || today()) + "T12:00:00")) / 86400000);
+    const stage = listingStage(item);
+    const hasExplicitStage = LISTING_STAGES.some(([value]) => value === item?.listingStatus);
+    // Alte Artikel ohne listingStatus nicht fälschlich als "nicht fotografiert" einstufen.
+    if (hasExplicitStage && (stage === "eingelagert" || stage === "wird_fotografiert") && age >= 3) {
+      return { item, age, text: "Noch nicht online gestellt", priority: age >= daysLimit ? 0 : 1 };
+    }
+    if (age >= daysLimit && (!hasExplicitStage || stage === "online")) return { item, age, text: `Seit ${age} Tagen im Bestand – Verkauf prüfen`, priority: 2 };
+    if (age >= daysLimit && stage === "reserviert") return { item, age, text: `Seit ${age} Tagen reserviert – Status prüfen`, priority: 1 };
+    return null;
+  }).filter(Boolean).sort((a,b) => a.priority - b.priority || b.age - a.age).slice(0, 6);
+  document.getElementById("reminder-count").textContent = reminders.length;
+  host.innerHTML = reminders.length ? reminders.map(r => `
+    <div class="reminder-row"><div><strong>${escapeHTML(r.item.name)}</strong><small>${escapeHTML(r.text)} · ${r.age} Tage</small></div><button class="row-btn" type="button" data-action="edit" data-type="item" data-id="${escapeHTML(r.item.id)}">Ansehen</button></div>
+  `).join("") : '<p>Alles im Blick – aktuell keine Erinnerungen. 🎉</p>';
+}
+
+// ============================================
+// LAGERBESTAND
+// ============================================
+
+function renderInventory() {
+  const query = (document.getElementById("inventory-search")?.value || "")
+    .trim()
+    .toLowerCase();
+  const filter = document.getElementById("inventory-filter")?.value || "all";
+  const typeFilter = document.getElementById("inventory-type-filter")?.value || "all";
+  const sort = document.getElementById("inventory-sort")?.value || "newest";
+
+  const items = [...data.items]
+    .filter(item => filter === "all" || (filter === "sold" ? item.status === "sold" : item.status !== "sold"))
+    .filter(item => typeFilter === "all" || itemType(item) === typeFilter)
+    .filter(item =>
+      !query ||
+      `${item.name} ${item.brand || ""}`.toLowerCase().includes(query)
+    );
+
+  items.sort((a, b) => {
+    if (sort === "oldest") return String(a.date || "").localeCompare(String(b.date || ""));
+    if (sort === "price-high") return Number(b.cost || 0) - Number(a.cost || 0);
+    if (sort === "price-low") return Number(a.cost || 0) - Number(b.cost || 0);
+    if (sort === "name") return String(a.name || "").localeCompare(String(b.name || ""), "de");
+    return String(b.date || "").localeCompare(String(a.date || ""));
+  });
+
+  const emptyMessage = data.items.length
+    ? "Keine passenden Artikel gefunden."
+    : "Dein Bestand ist noch leer. Füge deinen ersten Artikel hinzu.";
+
+  const stageOptions = item => {
+    if (item.status === "sold") return '<option value="sold" selected>Verkauft</option>';
+    return LISTING_STAGES.map(([value, label]) =>
+      `<option value="${value}" ${listingStage(item) === value ? "selected" : ""}>${label}</option>`
+    ).join("");
+  };
+
+  const grid = document.getElementById("inventory-grid");
+  const table = document.getElementById("inventory-table");
+  const gridButton = document.getElementById("inventory-grid-view");
+  const tableButton = document.getElementById("inventory-table-view");
+
+  if (grid) {
+    grid.hidden = inventoryView !== "grid";
+    grid.innerHTML = items.length ? items.map(item => `
+      <article class="inventory-card">
+        <div class="inventory-card-image">
+          ${item.image
+            ? `<img data-action="view-item" data-id="${escapeHTML(item.id)}" src="${escapeHTML(item.image)}" alt="${escapeHTML(item.name || "Artikel")}">`
+            : `<div class="inventory-image-placeholder">▣<span>Kein Foto</span></div>`}
+          <span class="inventory-type-tag ${itemType(item) === "personal" ? "personal" : ""}">
+            ${ITEM_TYPE_LABELS[itemType(item)]}
+          </span>
+        </div>
+        <div class="inventory-card-body">
+          <div class="inventory-card-heading">
+            <div><h3>${escapeHTML(item.name || "Unbekannt")}</h3><p>${escapeHTML(item.brand || "Keine Marke angegeben")}</p></div>
+            <strong>${money(item.cost || 0)}</strong>
+          </div>
+          <div class="inventory-meta">
+            <span>${escapeHTML(itemType(item) === "personal" ? "Eigener Besitz" : (item.platform || "Plattform unbekannt"))}</span>
+            <span>${formatDate(item.date)}</span>
+          </div>
+          <label class="card-status-label">Artikelstatus
+            <select data-action="stage" data-id="${escapeHTML(item.id)}" ${item.status === "sold" ? "disabled" : ""}>
+              ${stageOptions(item)}
+            </select>
+          </label>
+          <div class="inventory-card-actions">
+            <button class="row-btn" data-action="edit" data-type="item" data-id="${escapeHTML(item.id)}">Bearbeiten</button>
+            <button class="row-btn" data-action="qr" data-id="${escapeHTML(item.id)}" ${qrEnabled() ? "" : "hidden"}>QR</button>
+            <button class="row-btn" data-action="duplicate" data-id="${escapeHTML(item.id)}">Duplizieren</button>
+            <button class="row-btn danger" data-action="delete" data-type="item" data-id="${escapeHTML(item.id)}">Löschen</button>
+          </div>
+        </div>
+      </article>
+    `).join("") : `<div class="empty inventory-empty">${emptyMessage}</div>`;
+  }
+
+  if (table) {
+    table.hidden = inventoryView !== "table";
+    table.innerHTML = tableOrEmpty(
+      ["Artikel", "Artikelart", "Einkaufskosten", "Plattform / Herkunft", "Datum", "Status", ""],
+      items.map(item => `
+        <tr>
+          <td>${itemCell(item, item.brand)}</td>
+          <td>${ITEM_TYPE_LABELS[itemType(item)]}</td>
+          <td>${money(item.cost || 0)}</td>
+          <td>${escapeHTML(itemType(item) === "personal" ? "Eigener Kleiderschrank" : (item.platform || "–"))}</td>
+          <td>${formatDate(item.date)}</td>
+          <td>
+            <select class="table-stage-select" data-action="stage" data-id="${escapeHTML(item.id)}" ${item.status === "sold" ? "disabled" : ""}>
+              ${stageOptions(item)}
+            </select>
+          </td>
+          ${actionButtons("item", item.id)}
+        </tr>
+      `),
+      emptyMessage
+    );
+  }
+
+  gridButton?.classList.toggle("active", inventoryView === "grid");
+  tableButton?.classList.toggle("active", inventoryView === "table");
+}
+
+// ============================================
+// EINKAUFSÜBERSICHT
+// ============================================
+
+function renderPurchases() {
+  document.getElementById("purchases-table").innerHTML =
+    tableOrEmpty(
+      ["Artikel", "Artikelart", "Kaufpreis", "Versand", "Gesamt", "Datum", ""],
+      [...data.items]
+        .sort((a, b) => b.date.localeCompare(a.date))
+        .map(item => `
+          <tr>
+            <td>${itemCell(item, item.brand)}</td>
+            <td>${ITEM_TYPE_LABELS[itemType(item)]}</td>
+            <td>${money(item.price || 0)}</td>
+            <td>${money(item.shipping || 0)}</td>
+            <td>${money(item.cost || 0)}</td>
+            <td>${formatDate(item.date)}</td>
+            ${actionButtons("item", item.id)}
+          </tr>
+        `),
+      "Noch keine Einkäufe eingetragen."
+    );
+}
+
+// ============================================
+// VERKAUFSÜBERSICHT
+// ============================================
+
+function renderSales() {
+  document.getElementById("sales-table").innerHTML =
+    tableOrEmpty(
+      ["Artikel", "Verkaufspreis", "Gebühren", "Versand", "Gewinn", "Datum", "Verkaufsdauer", ""],
+      [...data.sales]
+        .sort((a, b) => b.date.localeCompare(a.date))
+        .map(sale => {
+          const item = getItem(sale.itemId);
+          const result = item ? profit(sale, item) : 0;
+
+          return `
+            <tr>
+              <td>${itemCell(item)}</td>
+              <td>${money(sale.price)}</td>
+              <td>${money(sale.fees)}</td>
+              <td>${money(sale.shipping)}</td>
+              <td class="${result >= 0 ? "positive" : "negative"}">
+                ${money(result)}
+              </td>
+              <td>${formatDate(sale.date)}</td>
+              <td>${item?.date ? `${Math.max(0, Math.round((new Date(sale.date) - new Date(item.date)) / 86400000))} Tage` : "–"}</td>
+              ${actionButtons("sale", sale.id)}
+            </tr>
+          `;
+        }),
+      "Noch keine Verkäufe eingetragen."
+    );
+}
+
+// ============================================
+// ARTIKELAUSWAHL FÜR VERKAUF
+// ============================================
+
+function renderSaleOptions() {
+  const select = document.getElementById("sale-item");
+  const previous = select.value;
+
+  const available = data.items.filter(
+    item => item.status === "available"
+  );
+
+  select.innerHTML =
+    `<option value="">Artikel auswählen ...</option>` +
+    available.map(item => `
+      <option value="${item.id}">
+        ${escapeHTML(item.name)} – ${money(item.cost)}
+      </option>
+    `).join("");
+
+  if (available.some(item => item.id === previous)) {
+    select.value = previous;
+  }
+
+  updateSalePreview();
+}
+
+// ============================================
+// AUSGABENÜBERSICHT
+// ============================================
+
+function renderExpenses() {
+  document.getElementById("expenses-table").innerHTML =
+    tableOrEmpty(
+      ["Beschreibung", "Kategorie", "Betrag", "Datum", ""],
+      [...data.expenses]
+        .sort((a, b) => b.date.localeCompare(a.date))
+        .map(e => `
+          <tr>
+            <td>${escapeHTML(e.name)}</td>
+            <td>${escapeHTML(e.category)}</td>
+            <td class="negative">${money(e.amount)}</td>
+            <td>${formatDate(e.date)}</td>
+            ${actionButtons("expense", e.id)}
+          </tr>
+        `),
+      "Noch keine zusätzlichen Ausgaben."
+    );
+}
+
+// ============================================
+// STATISTIKEN
+// ============================================
+
+function renderStatistics() {
+  const revenue = data.sales.reduce(
+    (sum, s) => sum + Number(s.price || 0), 0
+  );
+
+  const purchaseCosts = data.items.reduce(
+    (sum, i) => sum + Number(i.cost || 0), 0
+  );
+
+  const expenses = data.expenses.reduce(
+    (sum, e) => sum + e.amount, 0
+  );
+
+   const result = totalResult();
+
+  document.getElementById("stats-revenue").textContent =
+    money(revenue);
+
+  document.getElementById("stats-profit").textContent =
+    money(result);
+
+  document.getElementById("stats-purchases").textContent =
+    money(purchaseCosts);
+
+  document.getElementById("stats-expenses").textContent =
+    money(expenses);
+
+  let resaleMoney = 0;
+  let personalMoney = 0;
+  let parentsMoney = 0;
+  data.sales.forEach(sale => {
+    const item = getItem(sale.itemId);
+    if (!item) return;
+    const net = Number(sale.price || 0) - Number(sale.fees || 0) - Number(sale.shipping || 0);
+    if (itemType(item) === "personal") {
+      const share = saleSharePercent(sale, item) / 100;
+      personalMoney += net * share;
+      parentsMoney += net * (1 - share);
+    } else {
+      resaleMoney += profit(sale, item);
+    }
+  });
+  document.getElementById("stats-resale-money").textContent = money(resaleMoney);
+  document.getElementById("stats-personal-money").textContent = money(personalMoney);
+  document.getElementById("stats-parents-money").textContent = money(parentsMoney);
+
+  const months = [];
+
+  for (let offset = 5; offset >= 0; offset--) {
+    const date = new Date();
+    date.setDate(1);
+    date.setMonth(date.getMonth() - offset);
+
+    const key = [
+      date.getFullYear(),
+      String(date.getMonth() + 1).padStart(2, "0")
+    ].join("-");
+    const monthProfit = totalResult(key);
+
+    months.push({
+      name: date.toLocaleDateString(({ de: "de-DE", en: "en-GB", fr: "fr-FR", es: "es-ES", tr: "tr-TR" })[selectedLanguage()] || "de-DE", {
+        month: "short"
+      }),
+      amount: monthProfit
+    });
+  }
+
+  const max = Math.max(
+    1,
+    ...months.map(m => Math.abs(m.amount))
+  );
+
+  document.getElementById("monthly-stats").innerHTML =
+    `<div class="bar-list">
+      ${months.map(m => `
+        <div class="bar-row">
+          <span>${m.name}</span>
+          <div class="bar-track">
+            <div class="bar-fill"
+              style="width:${Math.abs(m.amount) / max * 100}%">
+            </div>
+          </div>
+          <strong class="${m.amount < 0 ? "negative" : "positive"}">
+            ${money(m.amount)}
+          </strong>
+        </div>
+      `).join("")}
+    </div>`;
+  renderExtraAnalytics();
+}
+
+// ============================================
+// ALLES AKTUALISIEREN
+// ============================================
+
+function renderAll() {
+  renderDashboard();
+  renderInventory();
+  renderPurchases();
+  renderSaleOptions();
+  renderSales();
+  renderExpenses();
+  renderStatistics();
+  applyLanguage();
+}
+
+// ============================================
+// DATENSICHERUNG & CSV-EXPORT
+// ============================================
+function downloadFile(filename, content, type) {
+  const blob = new Blob([content], { type });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = filename; a.style.display = "none";
+  document.body.appendChild(a);   // nötig für Firefox, Safari und Handys
+  a.click();
+  setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 2000);
+}
+
+function exportBackup() {
+  const backup = { app: "StockProfit", version: 1, exportedAt: new Date().toISOString(), data };
+  downloadFile(`StockProfit-Backup-${today()}.json`, JSON.stringify(backup, null, 2), "application/json;charset=utf-8");
+  notify("Backup wurde heruntergeladen.");
+}
+
+function csvCell(value) {
+  const text = String(value ?? "");
+  return `"${text.replace(/"/g, '""')}"`;
+}
+function exportCSV() {
+  const rows = [
+    { name: "Artikel", headers: ["ID","Name","Marke","Artikelart","Einkaufspreis","Versand","Gesamtkosten","Datum","Plattform","Status"], data: data.items.map(i => [i.id,i.name,i.brand,itemType(i),i.price,i.shipping,i.cost,i.date,i.platform,i.status]) },
+    { name: "Verkaeufe", headers: ["ID","Artikel-ID","Verkaufspreis","Gebuehren","Versand","Eigener Anteil Prozent","Datum","Plattform"], data: data.sales.map(s => [s.id,s.itemId,s.price,s.fees,s.shipping,s.mySharePercent ?? 100,s.date,s.platform]) },
+    { name: "Ausgaben", headers: ["ID","Beschreibung","Kategorie","Betrag","Datum"], data: data.expenses.map(e => [e.id,e.name,e.category,e.amount,e.date]) }
+  ];
+  rows.forEach((group, index) => {
+    const csv = "\uFEFF" + [group.headers, ...group.data].map(row => row.map(csvCell).join(";")).join("\r\n");
+    // nacheinander starten, sonst blockieren Browser mehrere Downloads auf einmal
+    setTimeout(() => downloadFile(`StockProfit-${group.name}-${today()}.csv`, csv, "text/csv;charset=utf-8"), index * 600);
+  });
+  notify("Drei CSV-Dateien wurden exportiert.");
+}
+
+async function importBackup(file) {
+  if (!file) return;
+  try {
+    const parsed = JSON.parse(await file.text());
+    const incoming = normalizeData(parsed.data || parsed);
+    if (!confirm("Das Backup wird mit deinen vorhandenen Daten zusammengeführt. Bestehende Einträge werden nicht überschrieben. Fortfahren?")) return;
+    const merge = (current, added) => {
+      const ids = new Set(current.map(x => x.id));
+      const fresh = added.filter(x => x && x.id && !ids.has(x.id));
+      return [...current, ...fresh];
+    };
+    data.items = merge(data.items, incoming.items);
+    data.sales = merge(data.sales, incoming.sales);
+    data.expenses = merge(data.expenses, incoming.expenses);
+    await save();
+    notify("Backup sicher zusammengeführt. Vorhandene Einträge blieben erhalten.");
+  } catch (error) {
+    console.error(error);
+    notify("Backup konnte nicht gelesen werden.");
+  } finally {
+    const input = document.getElementById("import-backup");
+    if (input) input.value = "";
+  }
+}
+
+document.getElementById("export-backup")?.addEventListener("click", exportBackup);
+document.getElementById("export-csv")?.addEventListener("click", exportCSV);
+document.getElementById("import-backup")?.addEventListener("change", e => importBackup(e.target.files?.[0]));
+document.getElementById("reminder-days")?.addEventListener("change", e => {
+  localStorage.setItem("stockprofit_reminder_days", e.target.value);
+  renderDashboardReminders();
+});
+const qrSetting = document.getElementById("qr-enabled");
+if (qrSetting) {
+  qrSetting.checked = qrEnabled();
+  qrSetting.addEventListener("change", () => {
+    setQREnabled(qrSetting.checked);
+    notify(qrSetting.checked ? "QR-Codes aktiviert." : "QR-Codes deaktiviert.");
+    renderInventory();
+  });
+}
+
+// Konto vollständig löschen: Die eigentliche Auth-User-Löschung läuft serverseitig
+// über die Supabase Edge Function, niemals mit einem Service-Role-Key im Browser.
+document.getElementById("delete-account-button")?.addEventListener("click", async () => {
+  if (isGuest || !currentUser) return notify("Für den Gastmodus gibt es kein Konto zu löschen.");
+  const first = confirm("Möchtest du dein StockProfit-Konto wirklich dauerhaft löschen? Alle Cloud-Daten und Support-Anfragen dieses Kontos werden gelöscht. Dieser Vorgang kann nicht rückgängig gemacht werden.");
+  if (!first) return;
+  const second = prompt('Zur Bestätigung bitte „KONTO LÖSCHEN“ eingeben:');
+  if (second !== "KONTO LÖSCHEN") return notify("Löschung abgebrochen.");
+  const button = document.getElementById("delete-account-button");
+  button.disabled = true;
+  button.textContent = "Konto wird gelöscht …";
+  try {
+    const { error } = await supabaseClient.functions.invoke("delete-account");
+    if (error) throw error;
+    localStorage.removeItem(cacheKey(currentUser.id));
+    localStorage.removeItem(`stockprofit_qr_enabled_${currentUser.id}`);
+    localStorage.removeItem(`stockprofit_language_${currentUser.id}`);
     await supabaseClient.auth.signOut();
-    location.reload();
+    notify("Dein Konto wurde gelöscht.");
+  } catch (error) {
+    console.error("Konto-Löschung fehlgeschlagen:", error);
+    notify("Konto konnte nicht gelöscht werden. Bitte prüfe, ob die Edge Function eingerichtet ist.");
+  } finally {
+    button.disabled = false;
+    button.textContent = "Konto dauerhaft löschen";
+  }
+});
+
+// ============================================
+// SUPPORT – Tickets werden getrennt und nutzerbezogen in Supabase gespeichert.
+// Die SQL-Datei im ZIP richtet Tabelle und Zugriffsregeln ein.
+// ============================================
+function isStockProfitAdmin() {
+  return !!currentUser && currentUser.id === STOCKPROFIT_ADMIN_UID;
 }
 
-async function abmelden() {
-    if (gastModus) {
-        gastModusBeenden();
-        return;
-    }
-    sessionStorage.removeItem("aktuelleKlassenkasseId");
-    await supabaseClient.auth.signOut();
-    location.reload();
+async function loadSupportTickets() {
+  const host = document.getElementById("support-tickets");
+  if (!host || !currentUser) return;
+  const adminPanel = document.getElementById("support-admin-panel");
+  if (adminPanel) adminPanel.hidden = !isStockProfitAdmin();
+  host.innerHTML = "<p>Support-Anfragen werden geladen …</p>";
+  const { data: tickets, error } = await supabaseClient.from("support_requests")
+    .select("id,category,subject,message,screenshot_data,status,admin_reply,created_at,user_id")
+    .eq("user_id", currentUser.id).order("created_at", { ascending: false });
+  if (error) {
+    console.error("Support konnte nicht geladen werden:", error);
+    host.innerHTML = '<p>Support konnte nicht geladen werden.</p><p>Technische Meldung: ' + escapeHTML(error.message || error.code || "unbekannt") + '</p>';
+  } else if (!tickets?.length) {
+    host.innerHTML = "<p>Noch keine Anfragen vorhanden.</p>";
+  } else {
+    host.innerHTML = tickets.map(t => `
+      <article class="support-ticket">
+        <div class="support-ticket-head"><div><span class="ticket-category">${escapeHTML(t.category)}</span><h4>${escapeHTML(t.subject)}</h4><small>${formatDate(String(t.created_at || "").slice(0,10))}</small></div><span class="ticket-status">${escapeHTML(t.status || "Offen")}</span></div>
+        <p>${escapeHTML(t.message)}</p>
+        ${t.screenshot_data ? `<img class="ticket-shot" src="${escapeHTML(t.screenshot_data)}" alt="Screenshot">` : ""}
+        ${t.admin_reply ? `<div class="support-reply"><strong>Antwort von StockProfit Support</strong><p>${escapeHTML(t.admin_reply)}</p></div>` : '<small>Wir haben deine Anfrage erhalten. Eine Antwort erscheint hier.</small>'}
+      </article>`).join("");
+  }
+  if (isStockProfitAdmin()) await loadAdminSupportTickets();
+  applyLanguage();
 }
 
-async function pruefeEingeloggt() {
-    if (passwortWiederherstellung) {
-        neuesPasswortFormularZeigen();
-        return;
-    }
-
-    if (gastModus) {
-        document.body.classList.add("gast-modus");
-        aktuelleUserId = LOKALE_USER_ID;
-        const gespeicherteId = sessionStorage.getItem("aktuelleKlassenkasseId");
-        if (gespeicherteId) {
-            const { data: kasse } = await datenbank().from("kassen").select("id, name").eq("id", gespeicherteId).maybeSingle();
-            if (kasse) {
-                await kasseOeffnen(kasse.id, kasse.name);
-                return;
-            }
-            sessionStorage.removeItem("aktuelleKlassenkasseId");
-        }
-        bereichZeigen("kassenBereich");
-        kontoBereichVorbereiten();
-        await kassenLaden();
-        return;
-    }
-
-    const { data, error } = await supabaseClient.auth.getSession();
-    if (error) {
-        console.error("Fehler beim Prüfen der Anmeldung:", error);
-        return;
-    }
-
-    if (data.session) {
-        aktuelleUserId = data.session.user.id;
-        kontoEmailSetzen(data.session.user);
-        const gespeicherteKasseId = sessionStorage.getItem("aktuelleKlassenkasseId");
-
-        if (gespeicherteKasseId) {
-            const { data: kasse, error: kassenFehler } = await datenbank()
-                .from("kassen")
-                .select("id, name")
-                .eq("id", gespeicherteKasseId)
-                .maybeSingle();
-
-            if (kassenFehler) {
-                console.error("Fehler beim Wiederherstellen der Klassenkasse:", kassenFehler);
-            } else if (kasse) {
-                await kasseOeffnen(kasse.id, kasse.name);
-                await supportNachrichtenLaden();
-                return;
-            }
-
-            sessionStorage.removeItem("aktuelleKlassenkasseId");
-        }
-
-        bereichZeigen("kassenBereich");
-        kontoBereichVorbereiten();
-        await kassenLaden();
-        await supportNachrichtenLaden();
-    } else {
-        sessionStorage.removeItem("aktuelleKlassenkasseId");
-    }
+async function loadAdminSupportTickets() {
+  const host = document.getElementById("admin-support-tickets");
+  if (!host || !isStockProfitAdmin()) return;
+  host.innerHTML = "<p>Alle Support-Anfragen werden geladen …</p>";
+  const { data: tickets, error } = await supabaseClient.from("support_requests")
+    .select("id,user_id,category,subject,message,screenshot_data,status,admin_reply,created_at")
+    .order("created_at", { ascending: false });
+  if (error) {
+    console.error("Admin-Support konnte nicht geladen werden:", error);
+    host.innerHTML = `<p>Admin-Support konnte nicht geladen werden: ${escapeHTML(error.message || error.code || "unbekannter Fehler")}</p>`;
+    return;
+  }
+  if (!tickets?.length) { host.innerHTML = "<p>Noch keine Support-Anfragen vorhanden.</p>"; return; }
+  host.innerHTML = tickets.map(t => {
+    const status = t.status || "Offen";
+    const statusClass = status === "Gelöst" ? "resolved" : status === "In Bearbeitung" ? "progress" : "open";
+    return `
+    <details class="admin-ticket-compact" data-ticket-id="${escapeHTML(t.id)}">
+      <summary class="admin-ticket-summary">
+        <span class="admin-ticket-summary-main">
+          <strong>${escapeHTML(t.subject)}</strong>
+          <small>${escapeHTML(t.category)} · ${formatDate(String(t.created_at || "").slice(0,10))}</small>
+        </span>
+        <span class="ticket-status status-${statusClass}">${escapeHTML(status)}</span>
+        <span class="admin-ticket-chevron" aria-hidden="true">⌄</span>
+      </summary>
+      <div class="admin-ticket-content">
+        <small class="admin-ticket-user">Nutzer-ID: ${escapeHTML(t.user_id)}</small>
+        <p>${escapeHTML(t.message)}</p>
+        ${t.screenshot_data ? `<img class="ticket-shot" src="${escapeHTML(t.screenshot_data)}" alt="Screenshot des Nutzers">` : ""}
+        <label>Status<select class="admin-ticket-status"><option ${status === "Offen" ? "selected" : ""}>Offen</option><option ${status === "In Bearbeitung" ? "selected" : ""}>In Bearbeitung</option><option ${status === "Gelöst" ? "selected" : ""}>Gelöst</option></select></label>
+        <label>Deine Antwort<textarea class="admin-ticket-reply" rows="3" maxlength="5000" placeholder="Antwort an den Nutzer …">${escapeHTML(t.admin_reply || "")}</textarea></label>
+        <button class="primary admin-ticket-save" type="button">Antwort und Status speichern</button>
+      </div>
+    </details>`;
+  }).join("");
 }
 
-// ---------- DESIGN (Theme) ----------
-
-const DESIGN_SCHLUESSEL = "klassenkasse_design";
-const DESIGN_FARBEN = { bunt: "#7c4dff", finanz: "#1d4ed8", dunkel: "#0f172a" };
-
-function designSetzen(name) {
-    if (!DESIGN_FARBEN[name]) name = "finanz";
-    document.documentElement.setAttribute("data-theme", name);
-    try { localStorage.setItem(DESIGN_SCHLUESSEL, name); } catch (fehler) { /* ignorieren */ }
-
-    const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute("content", DESIGN_FARBEN[name]);
-
-    document.querySelectorAll("[data-design]").forEach(function (button) {
-        const aktiv = button.dataset.design === name;
-        button.classList.toggle("aktiv", aktiv);
-        button.setAttribute("aria-pressed", aktiv ? "true" : "false");
-    });
+async function saveAdminTicket(button) {
+  if (!isStockProfitAdmin()) return notify("Keine Berechtigung für die Support-Verwaltung.");
+  const card = button.closest(".admin-ticket-compact");
+  const id = card?.dataset.ticketId;
+  if (!id) return;
+  button.disabled = true;
+  const status = card.querySelector(".admin-ticket-status").value;
+  const admin_reply = card.querySelector(".admin-ticket-reply").value.trim();
+  const { error } = await supabaseClient.from("support_requests")
+    .update({ status, admin_reply }).eq("id", id);
+  button.disabled = false;
+  if (error) {
+    console.error("Support-Antwort konnte nicht gespeichert werden:", error);
+    return notify("Speichern fehlgeschlagen: " + (error.message || "unbekannter Fehler"));
+  }
+  notify("Support-Antwort wurde gespeichert.");
+  await loadAdminSupportTickets();
 }
 
-function designVorbereiten() {
-    document.querySelectorAll("[data-design]").forEach(function (button) {
-        button.addEventListener("click", function () {
-            designSetzen(button.dataset.design);
-        });
-    });
-    designSetzen(document.documentElement.getAttribute("data-theme"));
-}
+document.getElementById("admin-support-tickets")?.addEventListener("click", event => {
+  const button = event.target.closest(".admin-ticket-save");
+  if (button) saveAdminTicket(button);
+});
 
-window.onload = function () {
-    designVorbereiten();
-    const ausgabeDatumFeld = document.getElementById("ausgabeDatumInput");
-    if (ausgabeDatumFeld && !ausgabeDatumFeld.value) ausgabeDatumFeld.value = heutigesDatum();
-    document.getElementById("passwortVergessenButton").addEventListener("click", function () {
-        document.getElementById("wiederherstellungEmailInput").value = document.getElementById("emailInput").value.trim();
-        authMeldungSetzen("passwortResetMeldung", "", false);
-        formularAnzeigen("passwortVergessenForm");
-    });
-    document.getElementById("zurAnmeldungButton").addEventListener("click", function () {
-        formularAnzeigen("anmeldeFormular");
-    });
-    document.getElementById("gastModusButton").addEventListener("click", gastModusStarten);
-    document.getElementById("passwortVergessenForm").addEventListener("submit", passwortLinkAnfordern);
-    document.getElementById("passwortNeuForm").addEventListener("submit", neuesPasswortSpeichern);
-    document.getElementById("passwortInput").addEventListener("keydown", function (event) {
-        if (event.key === "Enter") anmelden();
-    });
-    linkFehlerPruefen();
-    document.getElementById("kontoLoeschenButton").addEventListener("click", kontoUndDatenLoeschen);
-    document.querySelectorAll(".support-form").forEach(function (form) {
-        form.addEventListener("submit", supportNachrichtSenden);
-    });
-    document.querySelectorAll(".support-aktualisieren").forEach(function (button) {
-        button.addEventListener("click", supportNachrichtenLaden);
-    });
-    document.querySelectorAll(".support-box").forEach(function (box) {
-        box.addEventListener("toggle", function () {
-            if (box.open) supportNachrichtenLaden();
-        });
-    });
-    document.getElementById("kontoLoeschBestaetigung").addEventListener("input", function () {
-        const bestaetigt = this.value.trim().toLocaleUpperCase("de") === "LÖSCHEN";
-        document.getElementById("kontoLoeschenButton").disabled = !bestaetigt;
-    });
-    document.getElementById("schuelerSuche").addEventListener("input", schuelerFilterAnwenden);
-    document.getElementById("kasseErstellenForm").addEventListener("submit", function (event) {
-        event.preventDefault();
-        kasseErstellen();
-    });
-    document.getElementById("mehrereSchuelerForm").addEventListener("submit", function (event) {
-        event.preventDefault();
-        mehrereSchuelerHinzufuegen();
-    });
-    document.getElementById("namenTextFilternButton").addEventListener("click", function () {
-        namenAusTextFiltern();
-    });
-    document.getElementById("schuelerFotoButton").addEventListener("click", function () {
-        document.getElementById("schuelerFotoInput").click();
-    });
-    document.getElementById("schuelerFotoInput").addEventListener("change", function (event) {
-        const fotos = Array.from(event.target.files || []);
-        if (fotos.length) textAusFotosLesen(fotos);
-    });
-    document.getElementById("berichtHerunterladenButton").addEventListener("click", berichtHerunterladen);
-    document.getElementById("berichtDruckenButton").addEventListener("click", berichtDrucken);
-    document.querySelectorAll(".filter-knopf").forEach(function (button) {
-        button.addEventListener("click", function () {
-            aktuellerSchuelerFilter = button.dataset.filter;
-            schuelerFilterAnwenden();
-        });
-    });
-    schuelerFilterAnwenden();
-    pruefeEingeloggt();
+document.getElementById("support-form")?.addEventListener("submit", async event => {
+  event.preventDefault();
+  if (!currentUser || !cloudReady) return notify("Bitte melde dich an und prüfe deine Cloud-Verbindung.");
+  const button = event.target.querySelector('button[type="submit"]');
+  button.disabled = true;
+  try {
+    const file = document.getElementById("support-screenshot").files?.[0];
+    const screenshot = file ? await compressImage(file, 900, 0.62) : null;
+    const ticket = {
+      user_id: currentUser.id,
+      category: document.getElementById("support-category").value,
+      subject: document.getElementById("support-subject").value.trim(),
+      message: document.getElementById("support-message").value.trim(),
+      screenshot_data: screenshot
+    };
+    const { error } = await supabaseClient.from("support_requests").insert(ticket);
+    if (error) throw error;
+    event.target.reset();
+    notify("Deine Support-Anfrage wurde gesendet.");
+    await loadSupportTickets();
+  } catch (error) {
+    console.error(error);
+    notify("Senden fehlgeschlagen: " + (error?.message || "unbekannter Fehler"));
+  } finally { button.disabled = false; }
+});
+document.getElementById("refresh-support")?.addEventListener("click", loadSupportTickets);
+document.getElementById("refresh-admin-support")?.addEventListener("click", loadAdminSupportTickets);
+
+// ============================================
+// SPRACHEN – speichert die Auswahl lokal pro angemeldetem Konto.
+// ============================================
+const translations = {
+  en: {
+    "Dashboard":"Dashboard","Lagerbestand":"Inventory","Einkäufe":"Purchases","Verkäufe":"Sales","Ausgaben":"Expenses","Statistiken":"Statistics","Support":"Support","Einstellungen":"Settings",
+    "Willkommen zurück! 👋":"Welcome back! 👋","Hier ist die Übersicht deines Reselling-Business.":"Here is your reselling business overview.","Artikel hinzufügen":"Add item","Gesamtumsatz":"Total revenue","Nettogewinn":"Net profit","Verkäufe":"Sales","Lagerbestand":"Inventory","Letzte Verkäufe":"Recent sales","Deine zuletzt verkauften Artikel":"Your latest sold items","Alle ansehen →":"View all →","Schnellzugriff":"Quick actions","Was möchtest du machen?":"What would you like to do?","Einkauf erfassen":"Record purchase","Neuen Artikel hinzufügen":"Add a new item","Verkauf eintragen":"Record sale","Verkauf dokumentieren":"Record a sale","Ausgabe eintragen":"Record expense","Weitere Kosten erfassen":"Record other costs",
+    "Erinnerungen":"Reminders","Artikel, um die du dich kümmern könntest":"Items that may need your attention","Dein Lager":"Your inventory","Einkäufe":"Purchases","Statistiken":"Statistics","Analysiere deine bisherigen Ergebnisse.":"Review your results.","Gesamtgewinn":"Total profit","Gesamteinkäufe":"Total purchases","Sonstige Ausgaben":"Other expenses","Gewinn pro Monat":"Profit per month","Deine Geldübersicht":"Your money overview","Geld durch Reselling":"Money from reselling","Geld durch Kleiderschrank":"Money from personal wardrobe","Geld für deine Eltern":"Money for your parents","Anzeigesprache":"Display language","Datensicherung & Export":"Backup & export","Backup herunterladen (JSON)":"Download backup (JSON)","Tabellen als CSV exportieren":"Export tables as CSV","Neue Support-Anfrage":"New support request","Fehler melden":"Report a bug","Verbesserung vorschlagen":"Suggest an improvement","Frage stellen":"Ask a question","Beschreibung":"Description","Screenshot (optional)":"Screenshot (optional)","Anfrage senden":"Send request","Meine Support-Anfragen":"My support requests"
+  },
+  fr: {"Dashboard":"Tableau de bord","Lagerbestand":"Inventaire","Einkäufe":"Achats","Verkäufe":"Ventes","Ausgaben":"Dépenses","Statistiken":"Statistiques","Support":"Assistance","Einstellungen":"Paramètres","Erinnerungen":"Rappels","Deine Geldübersicht":"Votre aperçu financier","Geld durch Reselling":"Revenus de revente","Geld durch Kleiderschrank":"Revenus des vêtements personnels","Geld für deine Eltern":"Part de vos parents","Anzeigesprache":"Langue d’affichage","Datensicherung & Export":"Sauvegarde et export","Neue Support-Anfrage":"Nouvelle demande d’assistance","Anfrage senden":"Envoyer la demande"},
+  es: {"Dashboard":"Panel","Lagerbestand":"Inventario","Einkäufe":"Compras","Verkäufe":"Ventas","Ausgaben":"Gastos","Statistiken":"Estadísticas","Support":"Soporte","Einstellungen":"Ajustes","Erinnerungen":"Recordatorios","Deine Geldübersicht":"Resumen de dinero","Geld durch Reselling":"Ganancias de reventa","Geld durch Kleiderschrank":"Ganancias de ropa personal","Geld für deine Eltern":"Dinero para tus padres","Anzeigesprache":"Idioma de visualización","Datensicherung & Export":"Copia de seguridad y exportación","Neue Support-Anfrage":"Nueva solicitud de soporte","Anfrage senden":"Enviar solicitud"},
+  tr: {"Dashboard":"Kontrol paneli","Lagerbestand":"Stok","Einkäufe":"Alışverişler","Verkäufe":"Satışlar","Ausgaben":"Giderler","Statistiken":"İstatistikler","Support":"Destek","Einstellungen":"Ayarlar","Erinnerungen":"Hatırlatmalar","Deine Geldübersicht":"Para özetin","Geld durch Reselling":"Yeniden satış geliri","Geld durch Kleiderschrank":"Kendi kıyafetlerinden gelir","Geld für deine Eltern":"Ailen için ayrılan para","Anzeigesprache":"Görüntüleme dili","Datensicherung & Export":"Yedekleme ve dışa aktarma","Neue Support-Anfrage":"Yeni destek talebi","Anfrage senden":"Talep gönder"}
 };
 
-// ---------- KASSEN-ÜBERSICHT ----------
+// Zusätzliche Übersetzungen für Formulare, Tabellen und Statusangaben.
+Object.assign(translations.en, {
+  "Willkommen zurück":"Welcome back","Verwalte dein Reselling-Business an einem Ort.":"Manage your reselling business in one place.","E-Mail-Adresse":"Email address","Passwort":"Password","Anmelden":"Log in","Passwort vergessen?":"Forgot password?","Noch kein Konto?":"No account yet?","Jetzt registrieren":"Sign up","Konto erstellen":"Create account","Schon ein Konto?":"Already have an account?","Zurück zur Anmeldung":"Back to login","Link anfordern":"Request link","Abmelden":"Log out","DEIN RESELLING BUSINESS":"YOUR RESELLING BUSINESS","Artikelname":"Item name","Marke":"Brand","Artikelart":"Item type","Für den Weiterverkauf gekauft":"Purchased for resale","Aus meinem eigenen Kleiderschrank":"From my personal wardrobe","Einkaufspreis (€)":"Purchase price (€)","Einkaufsversand (€)":"Purchase shipping (€)","Einkaufs-/Besitzdatum":"Purchase/ownership date","Einkaufsplattform":"Purchase platform","Foto (optional)":"Photo (optional)","＋ Artikel speichern":"＋ Save item","Neuen Artikel erfassen":"Add new item","Verkaufter Artikel":"Item sold","Verkaufspreis (€)":"Sale price (€)","Verkaufsgebühren (€)":"Selling fees (€)","Deine Versandkosten (€)":"Your shipping cost (€)","Verkaufsdatum":"Sale date","Verkaufsplattform":"Sales platform","＋ Verkauf speichern":"＋ Save sale","Beschreibung":"Description","Betrag (€)":"Amount (€)","Kategorie":"Category","Datum":"Date","＋ Ausgabe speichern":"＋ Save expense","Bearbeiten":"Edit","Löschen":"Delete","Alle Artikelarten":"All item types","Alle Status":"All statuses","Neueste zuerst":"Newest first","Älteste zuerst":"Oldest first","Höchster Einkaufspreis":"Highest purchase price","Niedrigster Einkaufspreis":"Lowest purchase price","Name A–Z":"Name A–Z","Eingelagert":"Stored","Wird fotografiert":"Being photographed","Online gestellt":"Listed online","Reserviert":"Reserved","Verkauft":"Sold","Offen":"Open","In Bearbeitung":"In progress","Gelöst":"Resolved","Aktualisieren":"Refresh","Screenshot ansehen":"View screenshot","Meine Support-Anfragen":"My support requests","Anfrage senden":"Send request","Erinnerung nach":"Remind after","Tagen":"days","Artikel, um die du dich kümmern könntest":"Items that may need your attention","Alles im Blick – aktuell keine Erinnerungen. 🎉":"All clear – no reminders right now. 🎉","Noch nicht online gestellt":"Not listed online yet"
+});
+Object.assign(translations.fr, {
+  "Willkommen zurück":"Bon retour","Verwalte dein Reselling-Business an einem Ort.":"Gérez votre activité de revente au même endroit.","E-Mail-Adresse":"Adresse e-mail","Passwort":"Mot de passe","Anmelden":"Se connecter","Passwort vergessen?":"Mot de passe oublié ?","Noch kein Konto?":"Pas encore de compte ?","Jetzt registrieren":"S’inscrire","Konto erstellen":"Créer un compte","Abmelden":"Se déconnecter","Artikelname":"Nom de l’article","Marke":"Marque","Artikelart":"Type d’article","Einkaufspreis (€)":"Prix d’achat (€)","Verkaufspreis (€)":"Prix de vente (€)","Verkaufsgebühren (€)":"Frais de vente (€)","Verkaufsdatum":"Date de vente","Bearbeiten":"Modifier","Löschen":"Supprimer","Erinnerung nach":"Rappel après","Anfrage senden":"Envoyer la demande","Offen":"Ouvert","In Bearbeitung":"En cours","Gelöst":"Résolu"
+});
+Object.assign(translations.es, {
+  "Willkommen zurück":"Bienvenido de nuevo","Verwalte dein Reselling-Business an einem Ort.":"Gestiona tu negocio de reventa en un solo lugar.","E-Mail-Adresse":"Correo electrónico","Passwort":"Contraseña","Anmelden":"Iniciar sesión","Passwort vergessen?":"¿Olvidaste tu contraseña?","Noch kein Konto?":"¿Aún no tienes cuenta?","Jetzt registrieren":"Registrarse","Konto erstellen":"Crear cuenta","Abmelden":"Cerrar sesión","Artikelname":"Nombre del artículo","Marke":"Marca","Artikelart":"Tipo de artículo","Einkaufspreis (€)":"Precio de compra (€)","Verkaufspreis (€)":"Precio de venta (€)","Verkaufsgebühren (€)":"Comisiones de venta (€)","Verkaufsdatum":"Fecha de venta","Bearbeiten":"Editar","Löschen":"Eliminar","Erinnerung nach":"Recordar después de","Anfrage senden":"Enviar solicitud","Offen":"Abierto","In Bearbeitung":"En curso","Gelöst":"Resuelto"
+});
+Object.assign(translations.tr, {
+  "Willkommen zurück":"Tekrar hoş geldin","Verwalte dein Reselling-Business an einem Ort.":"Alım satım işini tek yerden yönet.","E-Mail-Adresse":"E-posta adresi","Passwort":"Şifre","Anmelden":"Giriş yap","Passwort vergessen?":"Şifreni mi unuttun?","Noch kein Konto?":"Henüz hesabın yok mu?","Jetzt registrieren":"Kaydol","Konto erstellen":"Hesap oluştur","Abmelden":"Çıkış yap","Artikelname":"Ürün adı","Marke":"Marka","Artikelart":"Ürün türü","Einkaufspreis (€)":"Alış fiyatı (€)","Verkaufspreis (€)":"Satış fiyatı (€)","Verkaufsgebühren (€)":"Satış ücretleri (€)","Verkaufsdatum":"Satış tarihi","Bearbeiten":"Düzenle","Löschen":"Sil","Erinnerung nach":"Şu süreden sonra hatırlat","Anfrage senden":"Talep gönder","Offen":"Açık","In Bearbeitung":"İşlemde","Gelöst":"Çözüldü"
+});
+Object.assign(translations.en, {
+  "Verwalte deine Weiterverkaufsware und Kleidung aus deinem eigenen Kleiderschrank.":"Manage resale inventory and items from your personal wardrobe.","Alle Artikelarten":"All item types","Weiterverkaufsware":"Resale inventory","Eigener Kleiderschrank":"Personal wardrobe","Alle Status":"All statuses","Nicht verkauft":"Not sold","Kacheln":"Grid","Tabelle":"Table","Erfasse neue Weiterverkaufsware oder Artikel aus deinem privaten Kleiderschrank.":"Add resale inventory or items from your personal wardrobe.","Alle Einkäufe":"All purchases","Erfasse Verkäufe und behalte deinen Gewinn im Blick.":"Record sales and keep track of your profit.","Neuen Verkauf erfassen":"Record a new sale","Dein Anteil am Erlös nach Gebühren und Versand (%)":"Your share after fees and shipping (%)","Zum Beispiel 50 %, wenn du den Erlös mit deinen Eltern teilst.":"For example, 50% if you split the proceeds with your parents.","Verkaufsplattform":"Sales platform","Voraussichtlicher Gewinn:":"Estimated profit:","↗ Verkauf speichern":"↗ Save sale","Verkaufshistorie":"Sales history","Zusätzliche Kosten deines Reselling-Business.":"Additional costs of your reselling business.","Neue Ausgabe erfassen":"Record a new expense","＋ Ausgabe speichern":"＋ Save expense","Alle Ausgaben":"All expenses","Getrennt nach Reselling, eigener Kleidung und Elternanteil":"Separated into resale, personal wardrobe and parents’ share","Gewinn aus verkaufter Weiterverkaufsware":"Profit from sold resale items","Dein Anteil aus eigener Kleidung":"Your share from personal clothing","Anteil deiner Eltern aus geteilten Verkäufen":"Your parents’ share from split sales","Melde Fehler oder sende uns deine Verbesserungsvorschläge.":"Report bugs or send us suggestions for improvements.","↻ Aktualisieren":"↻ Refresh","Betreff":"Subject","Das Bild wird vor dem Senden verkleinert.":"The image will be resized before sending.","Deine Anfragen und Antworten werden in deinem Konto gespeichert.":"Your requests and replies are saved in your account.","Hier kannst du den Bearbeitungsstatus und Antworten sehen.":"Here you can see the status and replies.","Noch keine Anfragen vorhanden.":"No requests yet.","Sprache, Datensicherung und Erinnerungen verwalten.":"Manage language, backups and reminders.","Wähle die Sprache für die StockProfit-Oberfläche.":"Choose the language for the StockProfit interface.","Erstelle eine vollständige Sicherung oder exportiere deine Tabellen für Excel.":"Create a full backup or export your tables for Excel.","Backup wiederherstellen (wird mit deinen vorhandenen Daten zusammengeführt)":"Restore backup (will be merged with your existing data)","Beim Import werden vorhandene Einträge nicht überschrieben. Doppelte IDs werden übersprungen.":"Existing entries will not be overwritten during import. Duplicate IDs are skipped.","Lege fest, ab wann ein nicht verkaufter Artikel in deinen Erinnerungen auftaucht.":"Choose when an unsold item should appear in your reminders.","14 Tagen":"14 days","30 Tagen":"30 days","60 Tagen":"60 days","90 Tagen":"90 days","StockProfit © 2026 · Dein Reselling im Überblick.":"StockProfit © 2026 · Your reselling at a glance.","Abbrechen":"Cancel","Speichern":"Save","Offen":"Open","In Bearbeitung":"In progress","Gelöst":"Resolved"
+});
+Object.assign(translations.fr, {
+  "Verwalte deine Weiterverkaufsware und Kleidung aus deinem eigenen Kleiderschrank.":"Gérez vos articles destinés à la revente et vos vêtements personnels.","Alle Artikelarten":"Tous les types d’articles","Weiterverkaufsware":"Articles à revendre","Eigener Kleiderschrank":"Garde-robe personnelle","Alle Status":"Tous les statuts","Nicht verkauft":"Non vendu","Kacheln":"Vignettes","Tabelle":"Tableau","Artikelname":"Nom de l’article","Marke":"Marque","Artikelart":"Type d’article","Für den Weiterverkauf gekauft":"Acheté pour la revente","Aus meinem eigenen Kleiderschrank":"De ma garde-robe personnelle","Einkaufspreis (€)":"Prix d’achat (€)","Einkaufsversand (€)":"Livraison à l’achat (€)","Einkaufs-/Besitzdatum":"Date d’achat/de possession","Einkaufsplattform":"Plateforme d’achat","Foto (optional)":"Photo (facultatif)","＋ Artikel speichern":"＋ Enregistrer l’article","Alle Einkäufe":"Tous les achats","Erfasse Verkäufe und behalte deinen Gewinn im Blick.":"Enregistrez vos ventes et suivez vos bénéfices.","Neuen Verkauf erfassen":"Enregistrer une nouvelle vente","Verkaufter Artikel":"Article vendu","Verkaufspreis (€)":"Prix de vente (€)","Verkaufsgebühren (€)":"Frais de vente (€)","Deine Versandkosten (€)":"Vos frais d’expédition (€)","Dein Anteil am Erlös nach Gebühren und Versand (%)":"Votre part après frais et livraison (%)","Verkaufsdatum":"Date de vente","Voraussichtlicher Gewinn:":"Bénéfice estimé :","Verkaufshistorie":"Historique des ventes","Zusätzliche Kosten deines Reselling-Business.":"Coûts supplémentaires de votre activité de revente.","Neue Ausgabe erfassen":"Enregistrer une dépense","Betrag (€)":"Montant (€)","Kategorie":"Catégorie","Verpackung":"Emballage","Werbung":"Publicité","Sonstiges":"Autre","Datum":"Date","Alle Ausgaben":"Toutes les dépenses","Analysiere deine bisherigen Ergebnisse.":"Analysez vos résultats.","Gesamtumsatz":"Chiffre d’affaires total","Gesamtgewinn":"Bénéfice total","Gesamteinkäufe":"Achats totaux","Sonstige Ausgaben":"Autres dépenses","Getrennt nach Reselling, eigener Kleidung und Elternanteil":"Répartition entre revente, vêtements personnels et part des parents","Gewinn aus verkaufter Weiterverkaufsware":"Bénéfice des articles revendus","Dein Anteil aus eigener Kleidung":"Votre part des vêtements personnels","Anteil deiner Eltern aus geteilten Verkäufen":"Part de vos parents sur les ventes partagées","Melde Fehler oder sende uns deine Verbesserungsvorschläge.":"Signalez un problème ou proposez une amélioration.","Betreff":"Objet","Anfrage senden":"Envoyer la demande","Meine Support-Anfragen":"Mes demandes d’assistance","Sprache, Datensicherung und Erinnerungen verwalten.":"Gérer la langue, les sauvegardes et les rappels.","Anzeigesprache":"Langue d’affichage","Datensicherung & Export":"Sauvegarde et export","Erinnerung nach":"Rappel après","Abbrechen":"Annuler","Speichern":"Enregistrer"
+});
+Object.assign(translations.es, {
+  "Verwalte deine Weiterverkaufsware und Kleidung aus deinem eigenen Kleiderschrank.":"Gestiona tus artículos para reventa y tu ropa personal.","Alle Artikelarten":"Todos los tipos de artículos","Weiterverkaufsware":"Artículos para reventa","Eigener Kleiderschrank":"Armario personal","Alle Status":"Todos los estados","Nicht verkauft":"Sin vender","Kacheln":"Cuadrícula","Tabelle":"Tabla","Artikelname":"Nombre del artículo","Marke":"Marca","Artikelart":"Tipo de artículo","Für den Weiterverkauf gekauft":"Comprado para revender","Aus meinem eigenen Kleiderschrank":"De mi armario personal","Einkaufspreis (€)":"Precio de compra (€)","Einkaufsversand (€)":"Envío de compra (€)","Einkaufs-/Besitzdatum":"Fecha de compra/posesión","Einkaufsplattform":"Plataforma de compra","Foto (optional)":"Foto (opcional)","＋ Artikel speichern":"＋ Guardar artículo","Alle Einkäufe":"Todas las compras","Erfasse Verkäufe und behalte deinen Gewinn im Blick.":"Registra ventas y controla tus ganancias.","Neuen Verkauf erfassen":"Registrar una nueva venta","Verkaufter Artikel":"Artículo vendido","Verkaufspreis (€)":"Precio de venta (€)","Verkaufsgebühren (€)":"Comisiones de venta (€)","Deine Versandkosten (€)":"Tus gastos de envío (€)","Dein Anteil am Erlös nach Gebühren und Versand (%)":"Tu parte después de comisiones y envío (%)","Verkaufsdatum":"Fecha de venta","Voraussichtlicher Gewinn:":"Beneficio estimado:","Verkaufshistorie":"Historial de ventas","Zusätzliche Kosten deines Reselling-Business.":"Costes adicionales de tu negocio de reventa.","Neue Ausgabe erfassen":"Registrar un nuevo gasto","Betrag (€)":"Importe (€)","Kategorie":"Categoría","Verpackung":"Embalaje","Werbung":"Publicidad","Sonstiges":"Otros","Datum":"Fecha","Alle Ausgaben":"Todos los gastos","Analysiere deine bisherigen Ergebnisse.":"Analiza tus resultados.","Gesamtumsatz":"Ingresos totales","Gesamtgewinn":"Beneficio total","Gesamteinkäufe":"Compras totales","Sonstige Ausgaben":"Otros gastos","Getrennt nach Reselling, eigener Kleidung und Elternanteil":"Separado entre reventa, ropa personal y parte de tus padres","Gewinn aus verkaufter Weiterverkaufsware":"Beneficio de artículos revendidos","Dein Anteil aus eigener Kleidung":"Tu parte de la ropa personal","Anteil deiner Eltern aus geteilten Verkäufen":"Parte de tus padres en ventas compartidas","Melde Fehler oder sende uns deine Verbesserungsvorschläge.":"Informa de errores o envía sugerencias de mejora.","Betreff":"Asunto","Anfrage senden":"Enviar solicitud","Meine Support-Anfragen":"Mis solicitudes de soporte","Sprache, Datensicherung und Erinnerungen verwalten.":"Gestiona el idioma, las copias de seguridad y los recordatorios.","Anzeigesprache":"Idioma de visualización","Datensicherung & Export":"Copia de seguridad y exportación","Erinnerung nach":"Recordar después de","Abbrechen":"Cancelar","Speichern":"Guardar"
+});
+Object.assign(translations.tr, {
+  "Verwalte deine Weiterverkaufsware und Kleidung aus deinem eigenen Kleiderschrank.":"Yeniden satacağın ürünleri ve kendi kıyafetlerini yönet.","Alle Artikelarten":"Tüm ürün türleri","Weiterverkaufsware":"Yeniden satış ürünleri","Eigener Kleiderschrank":"Kendi gardırobun","Alle Status":"Tüm durumlar","Nicht verkauft":"Satılmadı","Kacheln":"Kartlar","Tabelle":"Tablo","Artikelname":"Ürün adı","Marke":"Marka","Artikelart":"Ürün türü","Für den Weiterverkauf gekauft":"Yeniden satmak için alındı","Aus meinem eigenen Kleiderschrank":"Kendi gardırobumdan","Einkaufspreis (€)":"Alış fiyatı (€)","Einkaufsversand (€)":"Alış kargo ücreti (€)","Einkaufs-/Besitzdatum":"Alış/sahiplik tarihi","Einkaufsplattform":"Alış platformu","Foto (optional)":"Fotoğraf (isteğe bağlı)","＋ Artikel speichern":"＋ Ürünü kaydet","Alle Einkäufe":"Tüm alışlar","Erfasse Verkäufe und behalte deinen Gewinn im Blick.":"Satışlarını kaydet ve kârını takip et.","Neuen Verkauf erfassen":"Yeni satış kaydet","Verkaufter Artikel":"Satılan ürün","Verkaufspreis (€)":"Satış fiyatı (€)","Verkaufsgebühren (€)":"Satış ücretleri (€)","Deine Versandkosten (€)":"Kargo masrafın (€)","Dein Anteil am Erlös nach Gebühren und Versand (%)":"Ücret ve kargodan sonra senin payın (%)","Verkaufsdatum":"Satış tarihi","Voraussichtlicher Gewinn:":"Tahmini kâr:","Verkaufshistorie":"Satış geçmişi","Zusätzliche Kosten deines Reselling-Business.":"Yeniden satış işinin ek giderleri.","Neue Ausgabe erfassen":"Yeni gider ekle","Betrag (€)":"Tutar (€)","Kategorie":"Kategori","Verpackung":"Paketleme","Werbung":"Reklam","Sonstiges":"Diğer","Datum":"Tarih","Alle Ausgaben":"Tüm giderler","Analysiere deine bisherigen Ergebnisse.":"Sonuçlarını incele.","Gesamtumsatz":"Toplam ciro","Gesamtgewinn":"Toplam kâr","Gesamteinkäufe":"Toplam alışlar","Sonstige Ausgaben":"Diğer giderler","Getrennt nach Reselling, eigener Kleidung und Elternanteil":"Yeniden satış, kişisel kıyafet ve ebeveyn payı ayrı ayrı","Gewinn aus verkaufter Weiterverkaufsware":"Yeniden satılan ürünlerden kâr","Dein Anteil aus eigener Kleidung":"Kendi kıyafetlerinden payın","Anteil deiner Eltern aus geteilten Verkäufen":"Paylaşılan satışlarda ailenin payı","Melde Fehler oder sende uns deine Verbesserungsvorschläge.":"Hataları bildir veya geliştirme önerilerini gönder.","Betreff":"Konu","Anfrage senden":"Talep gönder","Meine Support-Anfragen":"Destek taleplerim","Sprache, Datensicherung und Erinnerungen verwalten.":"Dil, yedekleme ve hatırlatmaları yönet.","Anzeigesprache":"Görüntüleme dili","Datensicherung & Export":"Yedekleme ve dışa aktarma","Erinnerung nach":"Şu süreden sonra hatırlat","Abbrechen":"İptal","Speichern":"Kaydet"
+});
 
-async function kassenLaden() {
-    const liste = document.getElementById("kassenListe");
-    liste.innerHTML = "";
-
-    const { data, error } = await datenbank()
-        .from("kassen")
-        .select("*")
-        .order("created_at", { ascending: true });
-
-    if (error) {
-        alert("Fehler beim Laden der Kassen: " + error.message);
-        return;
-    }
-
-    if (data.length === 0) {
-        const hinweis = document.createElement("li");
-        hinweis.classList.add("leer-hinweis");
-        hinweis.textContent = "Noch keine Klassenkasse. Lege unten deine erste an.";
-        liste.appendChild(hinweis);
-        return;
-    }
-
-    data.forEach(function (k) {
-        kasseEintragErstellen(k.id, k.name);
-    });
+function selectedLanguage() { return localStorage.getItem(`stockprofit_language_${currentUser?.id || "guest"}`) || "de"; }
+function applyLanguage() {
+  const lang = selectedLanguage();
+  const dict = translations[lang] || {};
+  document.documentElement.lang = lang;
+  document.title = (dict["StockProfit – Reselling Manager"] || "StockProfit – Reselling Manager");
+  const walker = document.createTreeWalker(document.querySelector(".app") || document.body, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  nodes.forEach(node => {
+    if (node.__spOriginalText === undefined) node.__spOriginalText = node.nodeValue;
+    const original = node.__spOriginalText;
+    const key = original.trim();
+    if (dict[key]) node.nodeValue = original.replace(key, dict[key]);
+    else node.nodeValue = original;
+  });
+  document.querySelectorAll("input[placeholder],textarea[placeholder]").forEach(el => {
+    if (!el.dataset.dePlaceholder) el.dataset.dePlaceholder = el.placeholder;
+    el.placeholder = dict[el.dataset.dePlaceholder] || el.dataset.dePlaceholder;
+  });
+  const select = document.getElementById("language-select");
+  if (select && select.value !== lang) select.value = lang;
 }
+document.getElementById("language-select")?.addEventListener("change", event => {
+  localStorage.setItem(`stockprofit_language_${currentUser?.id || "guest"}`, event.target.value);
+  // Re-render first so translations always start from the original German strings.
+  renderAll();
+  notify("Spracheinstellung gespeichert.");
+});
 
-function kasseEintragErstellen(id, name) {
-    const liste = document.getElementById("kassenListe");
+// ============================================
+// START
+// ============================================
 
-    const eintrag = document.createElement("li");
+updatePurchaseTypeFields();
+const reminderSelect = document.getElementById("reminder-days");
+if (reminderSelect) reminderSelect.value = localStorage.getItem("stockprofit_reminder_days") || "30";
+renderAll();
+applyDashboardWidgets();
+["widget-forecast", "widget-goal"].forEach(id => { const el=document.getElementById(id); if(el) el.checked = localStorage.getItem(`stockprofit_${id}`) !== "0"; });
+initAuthentication();
 
-    const oeffnenButton = document.createElement("button");
-    oeffnenButton.classList.add("kasse-oeffnen");
-    const kassenIcon = document.createElement("span");
-    kassenIcon.className = "kasse-icon";
-    kassenIcon.setAttribute("aria-hidden", "true");
-    kassenIcon.textContent = "€";
+// ============================================
+// APP-INSTALLATION & UPDATES (PWA)
+// ============================================
+let deferredInstallPrompt = null;
 
-    const details = document.createElement("span");
-    details.className = "kasse-details";
-    const titel = document.createElement("strong");
-    titel.className = "kasse-name";
-    titel.textContent = name;
-    const untertitel = document.createElement("span");
-    untertitel.className = "kasse-untertitel";
-    untertitel.textContent = "Beiträge und Ausgaben verwalten";
-    details.append(titel, untertitel);
-
-    const pfeil = document.createElement("span");
-    pfeil.className = "kasse-pfeil";
-    pfeil.setAttribute("aria-hidden", "true");
-    pfeil.textContent = "›";
-    oeffnenButton.append(kassenIcon, details, pfeil);
-    oeffnenButton.onclick = function () {
-        kasseOeffnen(id, name);
-    };
-
-    const umbenennenButton = document.createElement("button");
-    umbenennenButton.type = "button";
-    umbenennenButton.className = "umbenennen-btn";
-    umbenennenButton.textContent = "Umbenennen";
-    umbenennenButton.setAttribute("aria-label", "Klassenkasse " + name + " umbenennen");
-    umbenennenButton.onclick = async function () {
-        const neuerName = prompt("Neuer Name für die Klassenkasse:", name);
-        if (neuerName === null) return;
-
-        const bereinigterName = neuerName.trim();
-        if (!bereinigterName) {
-            alert("Bitte gib einen Namen ein.");
-            return;
-        }
-        if (bereinigterName === name) return;
-
-        const { error } = await datenbank()
-            .from("kassen")
-            .update({ name: bereinigterName })
-            .eq("id", id);
-
-        if (error) {
-            alert("Die Klassenkasse konnte nicht umbenannt werden. Bitte versuche es erneut.");
-            console.error("Fehler beim Umbenennen der Klassenkasse:", error);
-            return;
-        }
-
-        await kassenLaden();
-    };
-
-    const loeschenButton = document.createElement("button");
-    loeschenButton.type = "button";
-    loeschenButton.classList.add("loeschen-btn");
-    loeschenButton.setAttribute("aria-label", "Klassenkasse " + name + " löschen");
-    loeschenButton.title = "Klassenkasse löschen";
-    loeschenButton.appendChild(papierkorbIconErstellen());
-    loeschenButton.onclick = async function () {
-        const sicher = confirm(
-            "Klassenkasse \"" + name + "\" wirklich löschen? " +
-            "Alle Schüler und Ausgaben darin werden ebenfalls gelöscht."
-        );
-        if (!sicher) {
-            return;
-        }
-
-        const { error } = await datenbank()
-            .from("kassen")
-            .delete()
-            .eq("id", id);
-
-        if (error) {
-            alert("Fehler beim Löschen: " + error.message);
-            return;
-        }
-
-        await kassenLaden();
-    };
-
-    eintrag.appendChild(oeffnenButton);
-    eintrag.appendChild(umbenennenButton);
-    eintrag.appendChild(loeschenButton);
-    liste.appendChild(eintrag);
-}
-
-async function kasseErstellen() {
-    const name = document.getElementById("kassenNameInput").value.trim();
-    const meldung = document.getElementById("kasseErstellenMeldung");
-    const button = document.getElementById("kasseErstellenButton");
-
-    if (name === "") {
-        meldung.textContent = "Bitte gib einen Namen für die Klassenkasse ein.";
-        meldung.classList.add("meldung-fehler");
-        return;
-    }
-
-    meldung.textContent = "";
-    meldung.classList.remove("meldung-fehler");
+function showUpdateBanner(worker) {
+  const banner = document.getElementById("update-banner");
+  const button = document.getElementById("update-reload");
+  if (!banner || !button) return;
+  banner.hidden = false;
+  button.onclick = () => {
     button.disabled = true;
-    button.textContent = "Wird angelegt …";
+    worker.postMessage("SKIP_WAITING");
+  };
+}
 
+if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
+  const hadController = !!navigator.serviceWorker.controller;
+  let reloading = false;
+
+  // Sobald die neue Version übernommen ist, einmal neu laden
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (!hadController || reloading) return;
+    reloading = true;
+    location.reload();
+  });
+
+  window.addEventListener("load", async () => {
     try {
-        const { error } = await datenbank()
-            .from("kassen")
-            .insert({ user_id: aktuelleUserId, name: name });
+      const registration = await navigator.serviceWorker.register("./sw.js");
 
-        if (error) {
-            meldung.textContent = "Die Kasse konnte nicht angelegt werden. Bitte versuche es erneut.";
-            meldung.classList.add("meldung-fehler");
-            console.error("Fehler beim Anlegen der Klassenkasse:", error);
-            return;
-        }
+      if (registration.waiting && navigator.serviceWorker.controller) {
+        showUpdateBanner(registration.waiting);
+      }
 
-        document.getElementById("kassenNameInput").value = "";
-        meldung.textContent = "„" + name + "“ wurde angelegt.";
-        await kassenLaden();
-    } finally {
-        button.disabled = false;
-        button.textContent = "Kasse anlegen";
-    }
-}
-
-async function kasseOeffnen(id, name) {
-    aktuelleKasseId = id;
-    sessionStorage.setItem("aktuelleKlassenkasseId", id);
-    document.getElementById("kassenTitel").textContent = name;
-    document.getElementById("schuelerSuche").value = "";
-    aktuellerSchuelerFilter = "alle";
-    bereichZeigen("appBereich");
-    await datenLaden();
-}
-
-async function zurueckZurUebersicht() {
-    aktuelleKasseId = null;
-    sessionStorage.removeItem("aktuelleKlassenkasseId");
-    bereichZeigen("kassenBereich");
-    kontoBereichVorbereiten();
-    await kassenLaden();
-}
-
-// ---------- DATEN LADEN ----------
-
-async function datenLaden() {
-    document.getElementById("schuelerListe").innerHTML = "";
-    document.getElementById("ausgabenListe").innerHTML = "";
-
-    const { data: schuelerDaten, error: schuelerFehler } = await datenbank()
-        .from("schueler")
-        .select("*")
-        .eq("kasse_id", aktuelleKasseId)
-        .order("created_at", { ascending: true });
-
-    if (schuelerFehler) {
-        alert("Fehler beim Laden der Schüler: " + schuelerFehler.message);
-    } else {
-        schuelerDaten.forEach(function (s) {
-            schuelerEintragErstellen(s.id, s.name, s.betrag, s.bezahlt, s.bezahlt_am, s.zahlungsart);
+      registration.addEventListener("updatefound", () => {
+        const worker = registration.installing;
+        if (!worker) return;
+        worker.addEventListener("statechange", () => {
+          if (worker.state === "installed" && navigator.serviceWorker.controller) {
+            showUpdateBanner(worker);
+          }
         });
-    }
+      });
 
-    const { data: ausgabenDaten, error: ausgabenFehler } = await datenbank()
-        .from("ausgaben")
-        .select("*")
-        .eq("kasse_id", aktuelleKasseId)
-        .order("created_at", { ascending: true });
-
-    if (ausgabenFehler) {
-        alert("Fehler beim Laden der Ausgaben: " + ausgabenFehler.message);
-    } else {
-        ausgabenDaten.forEach(function (a) {
-            ausgabeEintragErstellen(a.id, a.zweck, a.betrag, a.datum || (a.created_at ? String(a.created_at).slice(0, 10) : heutigesDatum()), a.zahlungsart || "Bar");
-        });
-    }
-
-    kassenstandAktualisieren();
-}
-
-// ---------- SCHÜLER ----------
-
-async function schuelerHinzufuegen() {
-    const name = document.getElementById("nameInput").value;
-    const betrag = document.getElementById("betragInput").value;
-
-    if (name === "" || betrag === "") {
-        alert("Bitte Name und Betrag ausfüllen!");
-        return;
-    }
-
-    const { data, error } = await datenbank()
-        .from("schueler")
-        .insert({
-            user_id: aktuelleUserId,
-            kasse_id: aktuelleKasseId,
-            name: name,
-            betrag: betrag,
-            bezahlt: false,
-            bezahlt_am: null
-        })
-        .select()
-        .single();
-
-    if (error) {
-        alert("Fehler beim Speichern: " + error.message);
-        return;
-    }
-
-    schuelerEintragErstellen(data.id, data.name, data.betrag, data.bezahlt, data.bezahlt_am, data.zahlungsart);
-    kassenstandAktualisieren();
-
-    document.getElementById("nameInput").value = "";
-    document.getElementById("betragInput").value = "";
-}
-
-async function mehrereSchuelerHinzufuegen() {
-    const namen = document.getElementById("mehrereNamenInput").value
-        .split(/\r?\n/)
-        .map(function (name) { return name.trim(); })
-        .filter(Boolean);
-    const betragEingabe = document.getElementById("mehrereBetragInput").value;
-    const betrag = Number(betragEingabe);
-    const meldung = document.getElementById("mehrereSchuelerMeldung");
-    const button = document.getElementById("mehrereSchuelerButton");
-
-    meldung.classList.remove("meldung-fehler");
-    if (namen.length === 0 || betragEingabe === "" || !Number.isFinite(betrag) || betrag < 0) {
-        meldung.textContent = "Bitte trage mindestens einen Namen und einen gültigen Beitrag ein.";
-        meldung.classList.add("meldung-fehler");
-        return;
-    }
-
-    const neueSchueler = namen.map(function (name) {
-        return {
-            user_id: aktuelleUserId,
-            kasse_id: aktuelleKasseId,
-            name: name,
-            betrag: betrag,
-            bezahlt: false,
-            bezahlt_am: null
-        };
-    });
-
-    button.disabled = true;
-    button.textContent = "Wird hinzugefügt …";
-    meldung.textContent = "";
-
-    try {
-        const { data, error } = await datenbank()
-            .from("schueler")
-            .insert(neueSchueler)
-            .select();
-
-        if (error) {
-            meldung.textContent = "Die Namen konnten nicht gespeichert werden. Bitte versuche es erneut.";
-            meldung.classList.add("meldung-fehler");
-            console.error("Fehler beim Hinzufügen mehrerer Schüler:", error);
-            return;
-        }
-
-        data.forEach(function (s) {
-            schuelerEintragErstellen(s.id, s.name, s.betrag, s.bezahlt, s.bezahlt_am, s.zahlungsart);
-        });
-        kassenstandAktualisieren();
-        document.getElementById("mehrereNamenInput").value = "";
-        document.getElementById("mehrereBetragInput").value = "";
-        meldung.textContent = namen.length + (namen.length === 1 ? " Schüler wurde" : " Schüler wurden") + " hinzugefügt.";
-    } finally {
-        button.disabled = false;
-        button.textContent = "Alle hinzufügen";
-    }
-}
-
-function namenAusTextFiltern() {
-    const quelle = document.getElementById("erkannterTextInput");
-    const feld = document.getElementById("mehrereNamenInput");
-    const meldung = document.getElementById("namenTextFilterMeldung");
-    const zeilen = quelle.value.split(/\r?\n/).map(function (zeile) { return zeile.trim(); }).filter(Boolean);
-    const kommaListe = zeilen.filter(function (zeile) { return zeile.includes(","); }).length >= 2;
-    const namen = zeilen.map(function (zeile) { return namenAusZeileLesen(zeile, kommaListe); }).filter(Boolean);
-
-    meldung.classList.remove("meldung-fehler");
-    if (namen.length === 0) {
-        meldung.textContent = "Ich habe keine passenden Namen gefunden. Füge den Text zeilenweise ein; bei „Nachname, Vorname“ hilft das Komma.";
-        meldung.classList.add("meldung-fehler");
-        return;
-    }
-
-    feld.value = namen.join("\n");
-    meldung.textContent = namen.length + (namen.length === 1 ? " Name wurde" : " Namen wurden") + " gefunden. Bitte prüfe die Liste.";
-}
-
-function tesseractLaden() {
-    if (window.Tesseract) return Promise.resolve(window.Tesseract);
-
-    return new Promise(function (resolve, reject) {
-        const script = document.createElement("script");
-        script.src = "https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js";
-        script.onload = function () {
-            if (window.Tesseract) resolve(window.Tesseract);
-            else reject(new Error("Texterkennung konnte nicht geladen werden."));
-        };
-        script.onerror = function () {
-            reject(new Error("Texterkennung konnte nicht geladen werden. Bitte prüfe deine Internetverbindung."));
-        };
-        document.head.appendChild(script);
-    });
-}
-
-async function textAusFotosLesen(fotos) {
-    const button = document.getElementById("schuelerFotoButton");
-    const meldung = document.getElementById("fotoAuslesenMeldung");
-    const textFeld = document.getElementById("erkannterTextInput");
-    let arbeiter = null;
-    let fotoNummer = 1;
-    const erkannteTexte = [];
-
-    button.disabled = true;
-    meldung.classList.remove("meldung-fehler");
-    meldung.textContent = "Texterkennung wird vorbereitet …";
-
-    try {
-        const tesseract = await tesseractLaden();
-        arbeiter = await tesseract.createWorker("deu", 1, {
-            logger: function (status) {
-                if (status.status === "recognizing text") {
-                    meldung.textContent = "Lese Foto " + fotoNummer + " von " + fotos.length + " … " + Math.round(status.progress * 100) + "%";
-                } else if (status.status === "loading language traineddata") {
-                    meldung.textContent = "Lade die deutsche Texterkennung …";
-                }
-            }
-        });
-        await arbeiter.setParameters({ tessedit_pageseg_mode: "3", preserve_interword_spaces: "1" });
-
-        for (fotoNummer = 1; fotoNummer <= fotos.length; fotoNummer += 1) {
-            meldung.textContent = "Lese Foto " + fotoNummer + " von " + fotos.length + " …";
-            const ergebnis = await arbeiter.recognize(fotos[fotoNummer - 1]);
-            erkannteTexte.push(ergebnis.data.text.trim());
-        }
-
-        textFeld.value = erkannteTexte.filter(Boolean).join("\n\n");
-        textFeld.focus();
-        meldung.textContent = textFeld.value
-            ? "Der ganze erkannte Text steht jetzt im Feld. Du kannst danach die Namen herausfiltern."
-            : "Ich konnte keinen Text erkennen. Bitte versuche ein schärferes Foto.";
+      // Beim Zurückkehren in die App und stündlich nach Updates suchen
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) registration.update().catch(() => {});
+      });
+      setInterval(() => registration.update().catch(() => {}), 60 * 60 * 1000);
     } catch (error) {
-        meldung.textContent = error.message || "Das Foto konnte nicht gelesen werden.";
-        meldung.classList.add("meldung-fehler");
-        console.error("Fehler beim Auslesen des Fotos:", error);
-    } finally {
-        if (arbeiter) await arbeiter.terminate();
-        button.disabled = false;
-        document.getElementById("schuelerFotoInput").value = "";
+      console.warn("Service Worker konnte nicht registriert werden:", error);
     }
+  });
 }
 
-function namenAusZeileLesen(zeile, kommaListe) {
-    const ueberschriften = new Set([
-        "name", "namen", "vorname", "nachname", "schüler", "schueler", "klasse",
-        "schule", "liste", "klassenliste", "teilnehmer", "teilnehmerliste", "datum",
-        "geburtsdatum", "beitrag", "bezahlt", "unterschrift", "eltern", "lehrkraft",
-        "lehrer", "lehrerin", "summe", "adresse", "telefon", "außenlager", "außenlagers",
-        "prüfung", "prüfungen", "aufgaben", "lösung", "lösungen", "seite", "gesamt",
-        "beispiele", "namensverzeichnis", "jüdischen", "häftlinge", "häftling", "material",
-        "unterricht", "ergänzendes", "kz", "kz-außenlager"
-    ]);
-    const wortMuster = /^[A-ZÄÖÜ][A-Za-zÄÖÜäöüß'’\-]*$/;
-    const namensPartikel = new Set(["von", "van", "de", "di", "del", "da", "dos", "du"]);
-    const ohneNummer = zeile.trim()
-        .replace(/^(?:[•*▪‣-]\s*|[#№]?\s*\d{1,3}\s*[.)\-:]?\s*)+/, "");
-    if (kommaListe) {
-        const kommaIndex = ohneNummer.indexOf(",");
-        if (kommaIndex < 1) return "";
-
-        const nachname = ohneNummer.slice(0, kommaIndex).trim();
-        const vornameWorte = [];
-        for (const wort of ohneNummer.slice(kommaIndex + 1).trim().split(/\s+/)) {
-            const sauber = wort.replace(/^[^A-Za-zÄÖÜäöüß'’\-]+|[^A-Za-zÄÖÜäöüß'’\-]+$/g, "");
-            const klein = sauber.toLocaleLowerCase("de-DE");
-            if (!sauber || /\d/.test(wort) || ueberschriften.has(klein)) break;
-            if (namensPartikel.has(klein) || wortMuster.test(sauber)) vornameWorte.push(sauber);
-            else break;
-            if (vornameWorte.length === 3) break;
-        }
-        const vorname = vornameWorte.join(" ");
-        if (!namensTeilGueltig(nachname, wortMuster, namensPartikel, ueberschriften) ||
-            !namensTeilGueltig(vorname, wortMuster, namensPartikel, ueberschriften)) {
-            return "";
-        }
-        return nachname + " " + vorname;
-    }
-
-    const bereinigt = ohneNummer.replace(/[,;|]/g, " ");
-    if (!bereinigt || bereinigt.length > 90) return "";
-
-    const kandidaten = [];
-    for (const wort of bereinigt.split(/\s+/)) {
-        const sauber = wort.replace(/^[^A-Za-zÄÖÜäöüß'’\-]+|[^A-Za-zÄÖÜäöüß'’\-]+$/g, "");
-        if (!sauber) continue;
-        const klein = sauber.toLocaleLowerCase("de-DE");
-        if (ueberschriften.has(klein)) break;
-        if (/\d/.test(wort)) break;
-        if (namensPartikel.has(klein) || wortMuster.test(sauber)) {
-            kandidaten.push(sauber);
-            if (kandidaten.length === 4) break;
-        } else {
-            break;
-        }
-    }
-
-    return kandidaten.length >= 2 ? kandidaten.join(" ") : "";
-}
-
-function namensTeilGueltig(text, wortMuster, namensPartikel, ueberschriften) {
-    const worte = text.split(/\s+/).filter(Boolean);
-    if (worte.length === 0 || worte.length > 3) return false;
-    return worte.every(function (wort) {
-        const sauber = wort.replace(/^[^A-Za-zÄÖÜäöüß'’\-]+|[^A-Za-zÄÖÜäöüß'’\-]+$/g, "");
-        const klein = sauber.toLocaleLowerCase("de-DE");
-        return sauber && !/\d/.test(sauber) && !ueberschriften.has(klein) &&
-            (namensPartikel.has(klein) || wortMuster.test(sauber));
-    });
-}
-
-function heutigesDatum() {
-    const heute = new Date();
-    const jahr = heute.getFullYear();
-    const monat = String(heute.getMonth() + 1).padStart(2, "0");
-    const tag = String(heute.getDate()).padStart(2, "0");
-    return jahr + "-" + monat + "-" + tag;
-}
-
-function datumAlsDate(datum) {
-    const teile = datum.split("-").map(Number);
-    return new Date(teile[0], teile[1] - 1, teile[2]);
-}
-
-function datumAnzeigen(datum) {
-    return "📅 " + new Intl.DateTimeFormat("de-DE", {
-        day: "2-digit",
-        month: "short",
-        year: "numeric"
-    }).format(datumAlsDate(datum));
-}
-
-function datumLang(datum) {
-    return new Intl.DateTimeFormat("de-DE", {
-        day: "2-digit",
-        month: "long",
-        year: "numeric"
-    }).format(datumAlsDate(datum));
-}
-
-function papierkorbIconErstellen() {
-    const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    icon.setAttribute("viewBox", "0 0 24 24");
-    icon.setAttribute("aria-hidden", "true");
-    icon.classList.add("papierkorb-icon");
-
-    const deckel = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    deckel.setAttribute("d", "M4 7h16M10 11v6m4-6v6M6 7l1 13h10l1-13M9 7V4h6v3");
-    deckel.setAttribute("fill", "none");
-    deckel.setAttribute("stroke", "currentColor");
-    deckel.setAttribute("stroke-width", "1.8");
-    deckel.setAttribute("stroke-linecap", "round");
-    deckel.setAttribute("stroke-linejoin", "round");
-    icon.appendChild(deckel);
-    return icon;
-}
-
-function geldEinlesen(wert) {
-    let bereinigt = String(wert).trim().replace(/[\s€]/g, "");
-    if (bereinigt.includes(",") && bereinigt.includes(".")) {
-        bereinigt = bereinigt.replace(/\./g, "").replace(",", ".");
-    } else {
-        bereinigt = bereinigt.replace(",", ".");
-    }
-    return Number(bereinigt);
-}
-
-function geldAnzeigen(wert) {
-    return geldEinlesen(wert).toFixed(2).replace(".", ",");
-}
-
-function schuelerEintragErstellen(id, name, betrag, bezahlt, bezahltAm, zahlungsart) {
-    const liste = document.getElementById("schuelerListe");
-
-    const eintrag = document.createElement("li");
-    if (bezahlt) {
-        eintrag.classList.add("bezahlt");
-    }
-    eintrag.dataset.id = id;
-    eintrag.dataset.betrag = betrag;
-    eintrag.dataset.name = name;
-    eintrag.dataset.bezahltAm = bezahltAm || "";
-    eintrag.dataset.zahlungsart = zahlungsart || "";
-
-    const checkbox = document.createElement("input");
-    checkbox.type = "checkbox";
-    checkbox.checked = bezahlt;
-
-    const zahlungsdatum = document.createElement("span");
-    zahlungsdatum.className = "schueler-datum ausgabe-datum";
-    zahlungsdatum.style.display = bezahlt && bezahltAm ? "inline-flex" : "none";
-    zahlungsdatum.textContent = bezahltAm ? datumAnzeigen(bezahltAm) : "";
-    zahlungsdatum.setAttribute("aria-label", bezahltAm ? "Bezahlt am " + datumLang(bezahltAm) : "");
-
-    const zahlungsartAnzeige = document.createElement("span");
-    zahlungsartAnzeige.className = "schueler-datum ausgabe-datum";
-    zahlungsartAnzeige.style.display = bezahlt && zahlungsart ? "inline-flex" : "none";
-    zahlungsartAnzeige.textContent = zahlungsart ? "💳 " + zahlungsart : "";
-
-    checkbox.onchange = async function () {
-        let neuesDatum = null;
-        let neueZahlungsart = null;
-
-        if (checkbox.checked) {
-            const auswahl = prompt("Wie wurde der Beitrag bezahlt?\n1 = PayPal\n2 = Überweisung\n3 = Bar", "3");
-            if (auswahl === null) { checkbox.checked = false; return; }
-            const methoden = { "1": "PayPal", "2": "Überweisung", "3": "Bar" };
-            neueZahlungsart = methoden[auswahl.trim()];
-            if (!neueZahlungsart) {
-                alert("Bitte wähle 1, 2 oder 3 aus.");
-                checkbox.checked = false;
-                return;
-            }
-
-            const heute = heutigesDatum();
-            const heuteDeutsch = heute.split("-").reverse().join(".");
-            const datumText = prompt("An welchem Datum wurde der Beitrag bezahlt? (TT.MM.JJJJ)", heuteDeutsch);
-            if (datumText === null) { checkbox.checked = false; return; }
-            const teile = datumText.trim().match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})$/);
-            if (!teile) {
-                alert("Bitte gib das Datum im Format TT.MM.JJJJ ein, z. B. 07.12.2026.");
-                checkbox.checked = false;
-                return;
-            }
-            neuesDatum = teile[3] + "-" + teile[2].padStart(2, "0") + "-" + teile[1].padStart(2, "0");
-            const pruefDatum = new Date(Number(teile[3]), Number(teile[2]) - 1, Number(teile[1]));
-            if (pruefDatum.getFullYear() !== Number(teile[3]) || pruefDatum.getMonth() !== Number(teile[2]) - 1 || pruefDatum.getDate() !== Number(teile[1])) {
-                alert("Bitte gib ein gültiges Datum ein.");
-                checkbox.checked = false;
-                return;
-            }
-        }
-
-        eintrag.classList.toggle("bezahlt", checkbox.checked);
-        status.textContent = checkbox.checked ? "Bezahlt" : "Offen";
-        status.classList.toggle("status-bezahlt", checkbox.checked);
-        eintrag.dataset.bezahltAm = neuesDatum || "";
-        eintrag.dataset.zahlungsart = neueZahlungsart || "";
-        if (checkbox.checked) {
-            zahlungsdatum.textContent = datumAnzeigen(neuesDatum);
-            zahlungsdatum.setAttribute("aria-label", "Bezahlt am " + datumLang(neuesDatum));
-            zahlungsdatum.style.display = "inline-flex";
-            zahlungsartAnzeige.textContent = "💳 " + neueZahlungsart;
-            zahlungsartAnzeige.style.display = "inline-flex";
-        } else {
-            zahlungsdatum.style.display = "none";
-            zahlungsartAnzeige.style.display = "none";
-        }
-
-        const { error } = await datenbank()
-            .from("schueler")
-            .update({
-                bezahlt: checkbox.checked,
-                bezahlt_am: checkbox.checked ? neuesDatum : null,
-                zahlungsart: checkbox.checked ? neueZahlungsart : null
-            })
-            .eq("id", id);
-
-        if (error) {
-            alert("Fehler beim Aktualisieren: " + error.message);
-            checkbox.checked = !checkbox.checked;
-            alert("Bitte prüfe die Datenbank-Migration und lade die Seite anschließend neu.");
-            return;
-        }
-
-        kassenstandAktualisieren();
-    };
-
-    const text = document.createElement("span");
-    text.textContent = " " + name + " – " + geldAnzeigen(betrag) + " €";
-
-    const status = document.createElement("span");
-    status.className = "zahlungsstatus";
-    status.textContent = bezahlt ? "Bezahlt" : "Offen";
-    status.classList.toggle("status-bezahlt", bezahlt);
-
-    const bearbeitenButton = document.createElement("button");
-    bearbeitenButton.type = "button";
-    bearbeitenButton.className = "bearbeiten-btn";
-    bearbeitenButton.textContent = "Bearbeiten";
-    bearbeitenButton.onclick = function () {
-        schuelerBearbeiten(eintrag, text);
-    };
-
-    const loeschenButton = document.createElement("button");
-    loeschenButton.classList.add("loeschen-btn");
-    loeschenButton.setAttribute("aria-label", "Schülerbeitrag von " + name + " löschen");
-    loeschenButton.title = "Schülerbeitrag löschen";
-    loeschenButton.appendChild(papierkorbIconErstellen());
-    loeschenButton.onclick = async function () {
-        if (!confirm("Den Beitrag von „" + eintrag.dataset.name + "“ wirklich löschen?")) return;
-
-        const { error } = await datenbank()
-            .from("schueler")
-            .delete()
-            .eq("id", id);
-
-        if (error) {
-            alert("Fehler beim Löschen: " + error.message);
-            return;
-        }
-
-        eintrag.remove();
-        schuelerFilterAnwenden();
-        kassenstandAktualisieren();
-    };
-
-    eintrag.appendChild(checkbox);
-    eintrag.appendChild(text);
-    eintrag.appendChild(status);
-    eintrag.appendChild(zahlungsdatum);
-    eintrag.appendChild(zahlungsartAnzeige);
-    eintrag.appendChild(bearbeitenButton);
-    eintrag.appendChild(loeschenButton);
-    liste.appendChild(eintrag);
-    schuelerFilterAnwenden();
-}
-
-async function schuelerBearbeiten(eintrag, textElement) {
-    const neuerName = prompt("Name des Schülers:", eintrag.dataset.name);
-    if (neuerName === null) return;
-    const bereinigterName = neuerName.trim();
-    if (!bereinigterName) {
-        alert("Der Name darf nicht leer sein.");
-        return;
-    }
-
-    const neuerBetragText = prompt("Beitrag in Euro:", String(eintrag.dataset.betrag).replace(".", ","));
-    if (neuerBetragText === null) return;
-    const neuerBetrag = geldEinlesen(neuerBetragText);
-    if (!Number.isFinite(neuerBetrag) || neuerBetrag < 0) {
-        alert("Bitte gib einen gültigen Betrag ein.");
-        return;
-    }
-
-    const { error } = await datenbank()
-        .from("schueler")
-        .update({ name: bereinigterName, betrag: neuerBetrag })
-        .eq("id", eintrag.dataset.id);
-
-    if (error) {
-        alert("Der Schülerbeitrag konnte nicht geändert werden.");
-        console.error("Fehler beim Bearbeiten des Schülerbeitrags:", error);
-        return;
-    }
-
-    eintrag.dataset.name = bereinigterName;
-    eintrag.dataset.betrag = String(neuerBetrag);
-    textElement.textContent = " " + bereinigterName + " – " + geldAnzeigen(neuerBetrag) + " €";
-    eintrag.querySelector(".loeschen-btn").setAttribute("aria-label", "Schülerbeitrag von " + bereinigterName + " löschen");
-    schuelerFilterAnwenden();
-    kassenstandAktualisieren();
-}
-
-function schuelerFilterAnwenden() {
-    const eintraege = document.querySelectorAll("#schuelerListe li");
-    const suchfeld = document.getElementById("schuelerSuche");
-    const suchtext = suchfeld ? suchfeld.value.trim().normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase("de") : "";
-    let sichtbar = 0;
-
-    eintraege.forEach(function (eintrag) {
-        const istBezahlt = eintrag.classList.contains("bezahlt");
-        const passtZumStatus = aktuellerSchuelerFilter === "alle" ||
-            (aktuellerSchuelerFilter === "bezahlt" && istBezahlt) ||
-            (aktuellerSchuelerFilter === "offen" && !istBezahlt);
-        const name = (eintrag.dataset.name || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase("de");
-        const anzeigen = passtZumStatus && (!suchtext || name.includes(suchtext));
-        eintrag.hidden = !anzeigen;
-        if (anzeigen) sichtbar += 1;
-    });
-
-    document.querySelectorAll(".filter-knopf").forEach(function (button) {
-        const istAktiv = button.dataset.filter === aktuellerSchuelerFilter;
-        button.classList.toggle("aktiv", istAktiv);
-        button.setAttribute("aria-pressed", String(istAktiv));
-    });
-
-    const anzahl = document.getElementById("schuelerFilterAnzahl");
-    if (anzahl) {
-        anzahl.textContent = sichtbar + (sichtbar === 1 ? " Schüler angezeigt" : " Schüler angezeigt");
-    }
-
-    const keineTreffer = document.getElementById("schuelerKeineTreffer");
-    if (keineTreffer) {
-        keineTreffer.classList.toggle("versteckt", eintraege.length === 0 || sichtbar > 0);
-    }
-}
-
-// ---------- AUSGABEN ----------
-
-// ---------- BELEGE (Cloud für Konten, IndexedDB für Gäste) ----------
-
-const BELEG_BUCKET = "klassenkasse-belege";
-const BELEG_MAX_BYTES = 3 * 1024 * 1024;
-const BELEG_MIME_TYPES = ["application/pdf", "image/jpeg", "image/png", "image/webp"];
-
-function belegDatenbankOeffnen() {
-    return new Promise(function (resolve, reject) {
-        const request = indexedDB.open("klassenkasse_belege_v1", 1);
-        request.onupgradeneeded = function () {
-            const db = request.result;
-            if (!db.objectStoreNames.contains("belege")) {
-                db.createObjectStore("belege", { keyPath: "id" });
-            }
-        };
-        request.onsuccess = function () { resolve(request.result); };
-        request.onerror = function () { reject(request.error || new Error("Lokaler Belegspeicher konnte nicht geöffnet werden.")); };
-    });
-}
-
-async function lokalenBelegSpeichern(beleg) {
-    const db = await belegDatenbankOeffnen();
-    return new Promise(function (resolve, reject) {
-        const tx = db.transaction("belege", "readwrite");
-        tx.objectStore("belege").put(beleg);
-        tx.oncomplete = function () { db.close(); resolve(); };
-        tx.onerror = function () { db.close(); reject(tx.error || new Error("Beleg konnte lokal nicht gespeichert werden.")); };
-        tx.onabort = function () { db.close(); reject(tx.error || new Error("Belegspeicherung abgebrochen.")); };
-    });
-}
-
-async function lokaleBelegeFuerAusgabe(ausgabeId) {
-    const db = await belegDatenbankOeffnen();
-    return new Promise(function (resolve, reject) {
-        const tx = db.transaction("belege", "readonly");
-        const request = tx.objectStore("belege").getAll();
-        request.onsuccess = function () {
-            db.close();
-            resolve(request.result.filter(function (b) { return b.ausgabe_id === ausgabeId; }));
-        };
-        request.onerror = function () { db.close(); reject(request.error); };
-    });
-}
-
-async function lokalenBelegLoeschen(belegId) {
-    const db = await belegDatenbankOeffnen();
-    return new Promise(function (resolve, reject) {
-        const tx = db.transaction("belege", "readwrite");
-        tx.objectStore("belege").delete(belegId);
-        tx.oncomplete = function () { db.close(); resolve(); };
-        tx.onerror = function () { db.close(); reject(tx.error); };
-    });
-}
-
-function dateinameSicher(dateiname) {
-    return String(dateiname || "beleg").replace(/[^\w.\-äöüÄÖÜß]/g, "_").slice(0, 120);
-}
-
-async function belegDateiOeffnen(beleg) {
-    if (gastModus) {
-        const url = URL.createObjectURL(beleg.datei);
-        const fenster = window.open(url, "_blank", "noopener");
-        if (!fenster) {
-            const link = document.createElement("a");
-            link.href = url;
-            link.download = beleg.dateiname;
-            link.click();
-        }
-        setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
-        return;
-    }
-    const { data, error } = await supabaseClient.storage.from(BELEG_BUCKET)
-        .createSignedUrl(beleg.storage_pfad, 60);
-    if (error || !data || !data.signedUrl) {
-        alert("Der Beleg konnte nicht geöffnet werden: " + (error ? error.message : "Kein Link erhalten."));
-        return;
-    }
-    window.open(data.signedUrl, "_blank", "noopener");
-}
-
-async function belegeAnzeigen(ausgabeId, container) {
-    try {
-        let belege = [];
-        if (gastModus) {
-            belege = await lokaleBelegeFuerAusgabe(ausgabeId);
-        } else {
-            const { data, error } = await supabaseClient.from("belege")
-                .select("id, dateiname, mime_type, groesse, storage_pfad, created_at")
-                .eq("ausgabe_id", ausgabeId)
-                .eq("kasse_id", aktuelleKasseId)
-                .order("created_at", { ascending: true });
-            if (error) throw error;
-            belege = data || [];
-        }
-
-        container.innerHTML = "";
-        belege.forEach(function (beleg) {
-            const zeile = document.createElement("div");
-            zeile.className = "beleg-zeile";
-            const oeffnen = document.createElement("button");
-            oeffnen.type = "button";
-            oeffnen.className = "beleg-oeffnen";
-            oeffnen.textContent = "📎 " + beleg.dateiname;
-            oeffnen.onclick = function () { belegDateiOeffnen(beleg); };
-            zeile.appendChild(oeffnen);
-            container.appendChild(zeile);
-        });
-    } catch (fehler) {
-        console.error("Belege konnten nicht geladen werden:", fehler);
-        container.textContent = "Belege konnten nicht geladen werden.";
-    }
-}
-
-async function belegHochladen(ausgabeId, datei, statusElement) {
-    if (!datei) return;
-    if (!BELEG_MIME_TYPES.includes(datei.type)) {
-        alert("Erlaubt sind PDF, JPG, PNG und WEBP.");
-        return;
-    }
-    if (datei.size <= 0 || datei.size > BELEG_MAX_BYTES) {
-        alert("Die Datei muss kleiner als 3 MB sein.");
-        return;
-    }
-
-    statusElement.textContent = "Beleg wird hochgeladen …";
-    try {
-        if (gastModus) {
-            const beleg = {
-                id: lokaleId(),
-                ausgabe_id: ausgabeId,
-                kasse_id: aktuelleKasseId,
-                dateiname: datei.name,
-                mime_type: datei.type,
-                groesse: datei.size,
-                datei: datei,
-                created_at: new Date().toISOString()
-            };
-            await lokalenBelegSpeichern(beleg);
-        } else {
-            const pfad = aktuelleUserId + "/" + aktuelleKasseId + "/" + ausgabeId + "/" +
-                lokaleId() + "_" + dateinameSicher(datei.name);
-            const { error: uploadFehler } = await supabaseClient.storage.from(BELEG_BUCKET)
-                .upload(pfad, datei, { contentType: datei.type, upsert: false });
-            if (uploadFehler) throw uploadFehler;
-
-            const { error: datenFehler } = await supabaseClient.from("belege").insert({
-                user_id: aktuelleUserId,
-                kasse_id: aktuelleKasseId,
-                ausgabe_id: ausgabeId,
-                dateiname: datei.name,
-                mime_type: datei.type,
-                groesse: datei.size,
-                storage_pfad: pfad
-            });
-            if (datenFehler) {
-                await supabaseClient.storage.from(BELEG_BUCKET).remove([pfad]);
-                throw datenFehler;
-            }
-        }
-        statusElement.textContent = "Beleg gespeichert.";
-        await belegeAnzeigen(ausgabeId, statusElement.parentElement.querySelector(".beleg-liste"));
-    } catch (fehler) {
-        console.error("Beleg-Upload fehlgeschlagen:", fehler);
-        statusElement.textContent = "Upload fehlgeschlagen.";
-        alert("Der Beleg konnte nicht gespeichert werden: " + (fehler.message || "Unbekannter Fehler"));
-    }
-}
-
-async function ausgabeHinzufuegen() {
-    const zweck = document.getElementById("zweckInput").value.trim();
-    const betrag = document.getElementById("ausgabeBetragInput").value;
-    const zahlungsart = document.getElementById("ausgabeZahlungsartInput").value;
-    const datum = document.getElementById("ausgabeDatumInput").value || heutigesDatum();
-
-    if (zweck === "" || betrag === "") {
-        alert("Bitte Zweck und Betrag ausfüllen!");
-        return;
-    }
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(datum)) {
-        alert("Bitte wähle ein gültiges Zahlungsdatum aus.");
-        return;
-    }
-
-    const { data, error } = await datenbank()
-        .from("ausgaben")
-        .insert({
-            user_id: aktuelleUserId,
-            kasse_id: aktuelleKasseId,
-            zweck: zweck,
-            betrag: betrag,
-            datum: datum,
-            zahlungsart: zahlungsart
-        })
-        .select()
-        .single();
-
-    if (error) {
-        alert("Fehler beim Speichern: " + error.message + "\nFalls die neuen Felder noch fehlen, führe zuerst die SQL-Datei aus.");
-        return;
-    }
-
-    ausgabeEintragErstellen(data.id, data.zweck, data.betrag, data.datum || datum, data.zahlungsart || zahlungsart);
-    kassenstandAktualisieren();
-
-    document.getElementById("zweckInput").value = "";
-    document.getElementById("ausgabeBetragInput").value = "";
-    document.getElementById("ausgabeDatumInput").value = heutigesDatum();
-}
-
-function ausgabeEintragErstellen(id, zweck, betrag, zahlungsDatum, zahlungsart) {
-    const liste = document.getElementById("ausgabenListe");
-
-    const eintrag = document.createElement("li");
-    eintrag.dataset.id = id;
-    eintrag.dataset.betrag = betrag;
-    eintrag.dataset.zweck = zweck;
-    eintrag.dataset.datum = zahlungsDatum ? String(zahlungsDatum).slice(0, 10) : heutigesDatum();
-    eintrag.dataset.zahlungsart = zahlungsart || "Bar";
-
-    const text = document.createElement("span");
-    text.textContent = zweck + " – " + geldAnzeigen(betrag) + " €";
-
-    const datum = document.createElement("span");
-    datum.className = "ausgabe-datum";
-    const datumsWert = datumAlsDate(eintrag.dataset.datum);
-    datum.textContent = "📅 " + new Intl.DateTimeFormat("de-DE", {
-        day: "2-digit", month: "short", year: "numeric"
-    }).format(datumsWert);
-    datum.setAttribute("aria-label", "Bezahlt am " + new Intl.DateTimeFormat("de-DE", {
-        day: "2-digit", month: "long", year: "numeric"
-    }).format(datumsWert));
-
-    const zahlungsartAnzeige = document.createElement("span");
-    zahlungsartAnzeige.className = "ausgabe-datum";
-    zahlungsartAnzeige.textContent = "💳 " + eintrag.dataset.zahlungsart;
-
-    // Beleg-Upload: Gastmodus speichert lokal in IndexedDB, angemeldete Konten in Supabase.
-    const belegBereich = document.createElement("div");
-    belegBereich.className = "beleg-bereich";
-
-    const belegInput = document.createElement("input");
-    belegInput.type = "file";
-    belegInput.accept = ".pdf,.jpg,.jpeg,.png,.webp,application/pdf,image/jpeg,image/png,image/webp";
-    belegInput.className = "beleg-datei-input";
-    belegInput.setAttribute("aria-label", "Belegdatei für " + zweck + " auswählen");
-
-    const belegButton = document.createElement("button");
-    belegButton.type = "button";
-    belegButton.className = "beleg-hochladen";
-    belegButton.textContent = "📎 Beleg hochladen";
-    belegButton.onclick = function () { belegInput.click(); };
-
-    const belegStatus = document.createElement("span");
-    belegStatus.className = "beleg-status";
-    belegStatus.setAttribute("role", "status");
-
-    const belegListe = document.createElement("div");
-    belegListe.className = "beleg-liste";
-    belegInput.onchange = async function () {
-        const datei = belegInput.files && belegInput.files[0];
-        await belegHochladen(id, datei, belegStatus);
-        belegInput.value = "";
-    };
-
-    belegBereich.appendChild(belegButton);
-    belegBereich.appendChild(belegInput);
-    belegBereich.appendChild(belegStatus);
-    belegBereich.appendChild(belegListe);
-    belegeAnzeigen(id, belegListe);
-
-    const bearbeitenButton = document.createElement("button");
-    bearbeitenButton.type = "button";
-    bearbeitenButton.className = "bearbeiten-btn";
-    bearbeitenButton.textContent = "Bearbeiten";
-    bearbeitenButton.onclick = function () {
-        ausgabeBearbeiten(eintrag, text, datum, zahlungsartAnzeige);
-    };
-
-    const loeschenButton = document.createElement("button");
-    loeschenButton.classList.add("loeschen-btn");
-    loeschenButton.setAttribute("aria-label", zweck + " löschen");
-    loeschenButton.title = "Ausgabe löschen";
-    loeschenButton.appendChild(papierkorbIconErstellen());
-    loeschenButton.onclick = async function () {
-        if (!confirm("Die Ausgabe „" + eintrag.dataset.zweck + "“ wirklich löschen?")) return;
-
-        const { error } = await datenbank()
-            .from("ausgaben")
-            .delete()
-            .eq("id", id);
-
-        if (error) {
-            alert("Fehler beim Löschen: " + error.message);
-            return;
-        }
-
-        // Nur lokale Belege dieser Ausgabe entfernen; andere lokale Daten bleiben unberührt.
-        if (gastModus) {
-            try {
-                const zugehoerigeBelege = await lokaleBelegeFuerAusgabe(id);
-                for (const beleg of zugehoerigeBelege) await lokalenBelegLoeschen(beleg.id);
-            } catch (fehler) {
-                console.error("Lokale Belege konnten nicht vollständig entfernt werden:", fehler);
-            }
-        }
-        eintrag.remove();
-        kassenstandAktualisieren();
-    };
-
-    eintrag.appendChild(text);
-    eintrag.appendChild(datum);
-    eintrag.appendChild(zahlungsartAnzeige);
-    eintrag.appendChild(belegBereich);
-    eintrag.appendChild(bearbeitenButton);
-    eintrag.appendChild(loeschenButton);
-    liste.appendChild(eintrag);
-}
-
-async function ausgabeBearbeiten(eintrag, textElement, datumElement, zahlungsartElement) {
-    const neuerZweck = prompt("Wofür war die Ausgabe?", eintrag.dataset.zweck);
-    if (neuerZweck === null) return;
-    const bereinigterZweck = neuerZweck.trim();
-    if (!bereinigterZweck) return alert("Der Zweck darf nicht leer sein.");
-
-    const neuerBetragText = prompt("Betrag in Euro:", String(eintrag.dataset.betrag).replace(".", ","));
-    if (neuerBetragText === null) return;
-    const neuerBetrag = geldEinlesen(neuerBetragText);
-    if (!Number.isFinite(neuerBetrag) || neuerBetrag < 0) return alert("Bitte gib einen gültigen Betrag ein.");
-
-    const neuesDatum = prompt("Datum der Zahlung (JJJJ-MM-TT):", eintrag.dataset.datum);
-    if (neuesDatum === null) return;
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(neuesDatum)) return alert("Bitte gib ein gültiges Datum im Format JJJJ-MM-TT ein.");
-
-    const neueZahlungsart = prompt("Zahlungsart (PayPal, Überweisung oder Bar):", eintrag.dataset.zahlungsart);
-    if (neueZahlungsart === null) return;
-    const erlaubteArten = ["PayPal", "Überweisung", "Bar"];
-    if (!erlaubteArten.includes(neueZahlungsart)) return alert("Bitte wähle PayPal, Überweisung oder Bar.");
-
-    const { error } = await datenbank()
-        .from("ausgaben")
-        .update({ zweck: bereinigterZweck, betrag: neuerBetrag, datum: neuesDatum, zahlungsart: neueZahlungsart })
-        .eq("id", eintrag.dataset.id);
-
-    if (error) {
-        alert("Die Ausgabe konnte nicht geändert werden.");
-        console.error("Fehler beim Bearbeiten der Ausgabe:", error);
-        return;
-    }
-
-    eintrag.dataset.zweck = bereinigterZweck;
-    eintrag.dataset.betrag = String(neuerBetrag);
-    eintrag.dataset.datum = neuesDatum;
-    eintrag.dataset.zahlungsart = neueZahlungsart;
-    textElement.textContent = bereinigterZweck + " – " + geldAnzeigen(neuerBetrag) + " €";
-    datumElement.textContent = "📅 " + datumAnzeigen(neuesDatum).replace("📅 ", "");
-    zahlungsartElement.textContent = "💳 " + neueZahlungsart;
-    eintrag.querySelector(".loeschen-btn").setAttribute("aria-label", bereinigterZweck + " löschen");
-    kassenstandAktualisieren();
-}
-
-function berichtDatenErstellen() {
-    const schueler = Array.from(document.querySelectorAll("#schuelerListe li")).map(function (eintrag) {
-        return {
-            name: eintrag.dataset.name,
-            betrag: geldEinlesen(eintrag.dataset.betrag),
-            bezahlt: eintrag.querySelector('input[type="checkbox"]').checked,
-            datum: eintrag.dataset.bezahltAm || ""
-        };
-    });
-    const ausgaben = Array.from(document.querySelectorAll("#ausgabenListe li")).map(function (eintrag) {
-        return {
-            zweck: eintrag.dataset.zweck,
-            betrag: geldEinlesen(eintrag.dataset.betrag),
-            datum: eintrag.dataset.datum || "",
-            zahlungsart: eintrag.dataset.zahlungsart || "Bar"
-        };
-    });
-    const einnahmen = schueler.filter(function (s) { return s.bezahlt; })
-        .reduce(function (summe, s) { return summe + s.betrag; }, 0);
-    const ausgabenSumme = ausgaben.reduce(function (summe, a) { return summe + a.betrag; }, 0);
-
-    return {
-        name: document.getElementById("kassenTitel").textContent,
-        schueler: schueler,
-        ausgaben: ausgaben,
-        beitragGesamt: schueler.reduce(function (summe, s) { return summe + s.betrag; }, 0),
-        einnahmen: einnahmen,
-        ausgabenSumme: ausgabenSumme,
-        kassenstand: einnahmen - ausgabenSumme
-    };
-}
-
-function datumFuerBericht(datum) {
-    return datum ? datumLang(String(datum).slice(0, 10)) : "—";
-}
-
-function csvWert(wert) {
-    const text = String(wert == null ? "" : wert);
-    return '"' + text.replace(/"/g, '""') + '"';
-}
-
-function berichtHerunterladen() {
-    const bericht = berichtDatenErstellen();
-    const zeilen = [
-        ["Klassenkasse", bericht.name],
-        ["Erstellt am", datumLang(heutigesDatum())],
-        ["Beiträge gesamt", geldAnzeigen(bericht.beitragGesamt) + " €"],
-        ["Eingenommen", geldAnzeigen(bericht.einnahmen) + " €"],
-        ["Ausgegeben", geldAnzeigen(bericht.ausgabenSumme) + " €"],
-        ["Kassenstand", geldAnzeigen(bericht.kassenstand) + " €"],
-        [],
-        ["Art", "Name oder Zweck", "Betrag (€)", "Status", "Datum", "Zahlungsart"]
-    ];
-
-    bericht.schueler.forEach(function (s) {
-        zeilen.push(["Beitrag", s.name, geldAnzeigen(s.betrag), s.bezahlt ? "Bezahlt" : "Offen", datumFuerBericht(s.datum), "—"]);
-    });
-    bericht.ausgaben.forEach(function (a) {
-        zeilen.push(["Ausgabe", a.zweck, geldAnzeigen(a.betrag), "", datumFuerBericht(a.datum), a.zahlungsart]);
-    });
-
-    const csv = "\uFEFF" + zeilen.map(function (zeile) {
-        return zeile.map(csvWert).join(";");
-    }).join("\r\n");
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
-    const link = document.createElement("a");
-    const dateiname = bericht.name.normalize("NFD").replace(/[\u0300-\u036f]/g, "")
-        .replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-|-$/g, "") || "Klassenkasse";
-    link.href = URL.createObjectURL(blob);
-    link.download = dateiname + "-Bericht-" + heutigesDatum() + ".csv";
-    link.click();
-    setTimeout(function () { URL.revokeObjectURL(link.href); }, 1000);
-}
-
-function htmlSicher(text) {
-    return String(text == null ? "" : text).replace(/[&<>"']/g, function (zeichen) {
-        return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[zeichen];
-    });
-}
-
-function berichtDrucken() {
-    const bericht = berichtDatenErstellen();
-    const druckFenster = window.open("", "_blank", "width=900,height=750");
-    if (!druckFenster) {
-        alert("Der Bericht konnte nicht geöffnet werden. Bitte erlaube Pop-ups für diese App.");
-        return;
-    }
-
-    const schuelerZeilen = bericht.schueler.map(function (s) {
-        return "<tr><td>Beitrag</td><td>" + htmlSicher(s.name) + "</td><td>" + geldAnzeigen(s.betrag) + " €</td><td>" +
-            (s.bezahlt ? "Bezahlt" : "Offen") + "</td><td>" + htmlSicher(datumFuerBericht(s.datum)) + "</td><td>—</td></tr>";
-    }).join("");
-    const ausgabenZeilen = bericht.ausgaben.map(function (a) {
-        return "<tr><td>Ausgabe</td><td>" + htmlSicher(a.zweck) + "</td><td>" + geldAnzeigen(a.betrag) + " €</td><td>—</td><td>" +
-            htmlSicher(datumFuerBericht(a.datum)) + "</td><td>" + htmlSicher(a.zahlungsart || "Bar") + "</td></tr>";
-    }).join("");
-
-    druckFenster.document.open();
-    druckFenster.document.write("<!doctype html><html lang=\"de\"><head><meta charset=\"utf-8\"><title>" +
-        "Kassenbericht – " + htmlSicher(bericht.name) + "</title><style>body{font:14px Arial,sans-serif;margin:32px;color:#263746}" +
-        "h1{color:#234638} .summen{display:flex;gap:24px;margin:20px 0} .summen div{padding:10px;background:#f1f6f2;border-radius:6px}" +
-        "table{width:100%;border-collapse:collapse;margin-top:18px}th,td{padding:8px;border-bottom:1px solid #dfe6e2;text-align:left}" +
-        "th{background:#edf4ef}@media print{body{margin:10mm}}</style></head><body><h1>Kassenbericht: " +
-        htmlSicher(bericht.name) + "</h1><p>Erstellt am " + htmlSicher(datumLang(heutigesDatum())) + "</p><div class=\"summen\">" +
-        "<div>Beiträge gesamt<br><strong>" + geldAnzeigen(bericht.beitragGesamt) + " €</strong></div><div>Eingenommen<br><strong>" +
-        geldAnzeigen(bericht.einnahmen) + " €</strong></div><div>Ausgegeben<br><strong>" + geldAnzeigen(bericht.ausgabenSumme) +
-        " €</strong></div><div>Kassenstand<br><strong>" + geldAnzeigen(bericht.kassenstand) + " €</strong></div></div>" +
-        "<table><thead><tr><th>Art</th><th>Name oder Zweck</th><th>Betrag</th><th>Status</th><th>Datum</th><th>Zahlungsart</th></tr></thead><tbody>" +
-        schuelerZeilen + ausgabenZeilen + "</tbody></table></body></html>");
-    druckFenster.document.close();
-    druckFenster.focus();
-    setTimeout(function () { druckFenster.print(); }, 300);
-}
-
-// ---------- KASSENSTAND ----------
-
-function kassenstandAktualisieren() {
-    schuelerFilterAnwenden();
-    const schuelerEintraege = document.querySelectorAll("#schuelerListe li");
-    let einnahmen = 0;
-    let beitraegeGesamt = 0;
-    schuelerEintraege.forEach(function (eintrag) {
-        const betrag = parseFloat(eintrag.dataset.betrag) || 0;
-        beitraegeGesamt += betrag;
-        if (eintrag.classList.contains("bezahlt")) {
-            einnahmen += betrag;
-        }
-    });
-
-    const ausgabenEintraege = document.querySelectorAll("#ausgabenListe li");
-    let ausgaben = 0;
-    ausgabenEintraege.forEach(function (eintrag) {
-        ausgaben += parseFloat(eintrag.dataset.betrag);
-    });
-
-    document.getElementById("summeEinnahmen").textContent = einnahmen.toFixed(2);
-    document.getElementById("summeAusgaben").textContent = ausgaben.toFixed(2);
-    document.getElementById("kassenstand").textContent = (einnahmen - ausgaben).toFixed(2);
-
-    const betragOffen = beitraegeGesamt - einnahmen;
-    document.getElementById("beitraegeGesamt").textContent = beitraegeGesamt.toFixed(2).replace(".", ",");
-    document.getElementById("beitraegeBezahlt").textContent = einnahmen.toFixed(2).replace(".", ",");
-    document.getElementById("beitraegeOffen").textContent = betragOffen.toFixed(2).replace(".", ",");
-}
+window.addEventListener("beforeinstallprompt", event => {
+  event.preventDefault();
+  deferredInstallPrompt = event;
+  document.getElementById("install-app")?.removeAttribute("hidden");
+});
+
+document.getElementById("install-app")?.addEventListener("click", async () => {
+  if (!deferredInstallPrompt) return;
+  deferredInstallPrompt.prompt();
+  await deferredInstallPrompt.userChoice;
+  deferredInstallPrompt = null;
+  document.getElementById("install-app")?.setAttribute("hidden", "");
+});
+
+window.addEventListener("appinstalled", () => {
+  deferredInstallPrompt = null;
+  document.getElementById("install-app")?.setAttribute("hidden", "");
+  notify("StockProfit wurde installiert. ✓");
+});
