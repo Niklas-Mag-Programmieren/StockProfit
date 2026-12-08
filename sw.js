@@ -1,62 +1,61 @@
-// StockProfit Service Worker
-// Bei jedem Update dieser Version eine höhere Nummer eintragen,
-// dann zeigt die App den Hinweis „Neue Version verfügbar“.
-const VERSION = "1.6.1";
-const CACHE = "stockprofit-" + VERSION;
-const SHELL = [
+const CACHE_NAME = "klassenkasse-pwa-v1";
+const APP_SHELL = [
   "./",
   "./index.html",
   "./style.css",
   "./script.js",
   "./manifest.webmanifest",
-  "./icon-192.webp",
-  "./icon-512.webp",
-  "./apple-touch-icon.webp",
-  "./icon-maskable-512.webp"
+  "./icons/icon-192.png",
+  "./icons/icon-512.png",
+  "./icons/icon-512-maskable.png"
 ];
 
-self.addEventListener("install", event => {
-  event.waitUntil(
-    caches.open(CACHE).then(cache => cache.addAll(SHELL)).catch(() => {})
-  );
+self.addEventListener("install", (event) => {
+  event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)));
 });
 
-self.addEventListener("activate", event => {
-  event.waitUntil(
-    caches.keys()
-      .then(keys => Promise.all(
-        keys
-          .filter(key => key.startsWith("stockprofit-") && key !== CACHE)
-          .map(key => caches.delete(key))
-      ))
-      .then(() => self.clients.claim())
-  );
+self.addEventListener("activate", (event) => {
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys.filter((key) => key.startsWith("klassenkasse-pwa-") && key !== CACHE_NAME).map((key) => caches.delete(key)));
+    await self.clients.claim();
+  })());
 });
 
-self.addEventListener("message", event => {
-  if (event.data === "SKIP_WAITING") self.skipWaiting();
+self.addEventListener("message", (event) => {
+  if (event.data && event.data.type === "SKIP_WAITING") self.skipWaiting();
 });
 
-// Eigene Dateien: erst Netz (immer die neueste Version), ohne Netz aus dem Zwischenspeicher.
-// Supabase und andere Webseiten gehen immer direkt ans Netz und werden nie zwischengespeichert.
-self.addEventListener("fetch", event => {
+self.addEventListener("fetch", (event) => {
   const request = event.request;
   if (request.method !== "GET") return;
-
   const url = new URL(request.url);
+  // Supabase and all other external requests stay completely outside the cache.
   if (url.origin !== self.location.origin) return;
 
-  event.respondWith(
-    fetch(request, { cache: "no-cache" })
-      .then(response => {
-        if (response.ok) {
-          const copy = response.clone();
-          caches.open(CACHE).then(cache => cache.put(request, copy));
-        }
-        return response;
-      })
-      .catch(() =>
-        caches.match(request).then(hit => hit || caches.match("./index.html"))
-      )
-  );
+  if (request.mode === "navigate") {
+    event.respondWith((async () => {
+      try {
+        const fresh = await fetch(request, { cache: "no-store" });
+        const cache = await caches.open(CACHE_NAME);
+        cache.put("./index.html", fresh.clone());
+        return fresh;
+      } catch (_) {
+        return (await caches.match(request)) || (await caches.match("./index.html"));
+      }
+    })());
+    return;
+  }
+
+  event.respondWith((async () => {
+    const cached = await caches.match(request);
+    if (cached) return cached;
+    try {
+      const fresh = await fetch(request);
+      if (fresh.ok) (await caches.open(CACHE_NAME)).put(request, fresh.clone());
+      return fresh;
+    } catch (error) {
+      throw error;
+    }
+  })());
 });
